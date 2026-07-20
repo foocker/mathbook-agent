@@ -1,0 +1,25 @@
+{
+  "version": 1,
+  "settings": {
+    "target_count": 1,
+    "min_length": 180,
+    "max_length": 320,
+    "length_unit": "characters",
+    "format": {
+      "environment": "projectportrait",
+      "title_template": "{name} ({years})"
+    },
+    "placement_rules": "Place after the first section where the person's work is mathematically relevant."
+  },
+  "people": [
+    {
+      "person_id": "sample-mathematician",
+      "name": "Sample Mathematician",
+      "chapter": "04",
+      "placement": "after-section:4.2",
+      "relevance": "The person's work directly motivates the mathematical topic developed in this section.",
+      "sources": ["project-kb:verified-history-unit"],
+      "status": "planned"
+    }
+  ]
+}

@@ -1,0 +1,15 @@
+{
+  "name": "gpt-image-2",
+  "version": "2.0.0",
+  "category": "Image Generation / Decorative Illustration",
+  "description": "Generates decorative / narrative raster illustrations (title art, concept mood scenes, picture-book scenes). Built on GPT Image 2 / OpenAI-compatible APIs with three runtime modes — Garden local, host-native delegation, advisor-only. Precise, losslessly-scalable technical figures (charts, structural diagrams, schematics) are out of scope and belong to a vector tool chosen by the caller.",
+  "homepage": "https://github.com/ConardLi/garden-skills/tree/main/skills/gpt-image-2",
+  "compat": [
+    "claude-code",
+    "claude-ai",
+    "cursor",
+    "codex-cli",
+    "gemini-cli",
+    "opencode"
+  ]
+}

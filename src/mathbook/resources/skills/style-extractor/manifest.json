@@ -1,0 +1,14 @@
+{
+  "name": "style-extractor",
+  "version": "1.0.0",
+  "category": "Editorial / Writing-Style Extraction",
+  "description": "Extracts an operational, checkable writing-style constitution from a set of sample texts. Domain-agnostic: any genre or language runs the same method, producing a dimension-organized rule list plus few-shot gold passages to guide generation and support iterative refinement. Produces a per-domain output, not bound to any subject matter.",
+  "compat": [
+    "claude-code",
+    "claude-ai",
+    "cursor",
+    "codex-cli",
+    "gemini-cli",
+    "opencode"
+  ]
+}

@@ -1,0 +1,1293 @@
+from __future__ import annotations
+
+import json
+import hashlib
+import re
+import subprocess
+import sys
+import shutil
+import tempfile
+from dataclasses import replace
+from datetime import datetime
+from pathlib import Path
+
+from .artifacts import chapter_fingerprint, find_chapter, is_placeholder, planned_chapter_count
+from .biographies import biography_fingerprint, biography_prompt_settings, biography_stage
+from .checks import book_template_check, cover_asset, kb_integrity_check, repair_integrity_check, style_contract_check, tex_lint_check
+from .config import load_config
+from .gates import gate_status, set_gate_status, write_gate
+from .experience import relevant_experience
+from .issues import annotate_issue_resolution, load_issue_registry, parse_problem_inbox, write_issue_registry
+from .kb import build_units, canonical_sources, kb_ready
+from .initialization import source_policy
+from .repair_rules import apply_repair_rules, matching_repair_rules
+from .models import Check, ProjectConfig, ProjectStatus
+from .modules import enabled_checks
+from .ocr_quality import assess_markdown, write_quality_report
+from .runner import run_agent
+from .skills import SkillRegistry
+from .source_routing import pdf_sources_requiring_ocr
+
+
+def _text_files(folder: Path) -> list[Path]:
+    return sorted(path for path in folder.rglob("*") if path.is_file() and path.suffix.lower() in {".md", ".markdown", ".tex"})
+
+
+def _source_paths(config: ProjectConfig) -> list[Path]:
+    values = config.source_paths or ((config.source_path,) if config.source_path else ())
+    return [config.root / value for value in values]
+
+
+def _source_entries(config: ProjectConfig) -> list[tuple[Path, str]]:
+    paths = _source_paths(config)
+    ids = config.source_ids or tuple(path.stem for path in paths)
+    return [(path, ids[index] if index < len(ids) else path.stem) for index, path in enumerate(paths)]
+
+
+def _pdf_sources(config: ProjectConfig) -> list[tuple[Path, str]]:
+    return pdf_sources_requiring_ocr(config)
+
+
+def _artifact_for_source(folder: Path, source_id: str, repaired: bool = False) -> Path | None:
+    suffixes = {".md", ".markdown", ".tex"}
+    candidates = [path for path in folder.rglob("*") if path.is_file() and path.suffix.lower() in suffixes]
+    expected_stems = {source_id, f"{source_id}.repaired"} if repaired else {source_id}
+    return next((path for path in sorted(candidates) if path.stem in expected_stems), None)
+
+
+def _repair_artifact_complete(config: ProjectConfig, source_id: str) -> bool:
+    """Only accept repaired OCR with valid pages, images, and no FIXME markers."""
+    repaired = _artifact_for_source(config.root / "sources" / "repaired", source_id, repaired=True)
+    reports = sorted((config.root / "sources" / "repaired").rglob(f"{source_id}.repair-report.json"))
+    if repaired is None:
+        return False
+    # Keep the existing lifecycle for a missing report: source_integrity
+    # should surface that incomplete artifact instead of silently routing it
+    # back through OCR repair. A present report is the evidence we can use to
+    # decide whether the artifact needs a repair retry.
+    if not reports:
+        return True
+    try:
+        report = json.loads(reports[0].read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return False
+    try:
+        text = repaired.read_text(encoding="utf-8")
+    except OSError:
+        return False
+    return (
+        report.get("page_sequence_ok") is True
+        and not (report.get("missing_images") or [])
+        and "FIXME-OCR" not in text
+    )
+
+
+def _raw_ocr_artifact(config: ProjectConfig, source_id: str) -> Path | None:
+    for folder in ("ocr-raw", "raw-ocr"):
+        artifact = _artifact_for_source(config.root / "sources" / folder, source_id)
+        if artifact:
+            return artifact
+    return None
+
+
+def _ocr_images_dir(config: ProjectConfig, source_id: str) -> Path:
+    multi = len(pdf_sources_requiring_ocr(config)) > 1
+    return config.root / "sources" / "ocr-images" / source_id if multi else config.root / "sources" / "ocr-images"
+
+
+def _quality_report_for(config: ProjectConfig, source_id: str) -> Path | None:
+    candidates = [
+        config.root / "sources" / "canonical" / source_id / f"{source_id}.ocr-quality.json",
+        config.root / "sources" / "canonical" / f"{source_id}.ocr-quality.json",
+    ]
+    return next((path for path in candidates if path.exists()), None)
+
+
+def _promote_quality_ocr(config: ProjectConfig, source_id: str) -> bool:
+    raw = _raw_ocr_artifact(config, source_id)
+    if raw is None:
+        return False
+    quality = assess_markdown(raw.read_text(encoding="utf-8"), _ocr_images_dir(config, source_id))
+    if not quality.passed:
+        write_quality_report(config.root / "logs" / "ocr-quality" / f"{source_id}.json", quality)
+        return False
+    multi = len(pdf_sources_requiring_ocr(config)) > 1
+    output_dir = config.root / "sources" / "canonical" / source_id if multi else config.root / "sources" / "canonical"
+    output_dir.mkdir(parents=True, exist_ok=True)
+    output = output_dir / f"{source_id}.md"
+    shutil.copy2(raw, output)
+    images = _ocr_images_dir(config, source_id)
+    if images.exists():
+        shutil.copytree(images, output_dir / "images", dirs_exist_ok=True)
+    write_quality_report(output_dir / f"{source_id}.ocr-quality.json", quality)
+    return True
+
+
+def _pending_pdf(config: ProjectConfig, stage: str) -> Path | None:
+    for pdf, source_id in _pdf_sources(config):
+        raw = _raw_ocr_artifact(config, source_id)
+        canonical = _artifact_for_source(config.root / "sources" / "canonical", source_id, repaired=True)
+        if stage == "ocr_extract" and not raw:
+            return pdf
+        if stage == "ocr_repair" and raw and not (canonical or _repair_artifact_complete(config, source_id)):
+            return pdf
+    return None
+
+
+def _pdf_stage(config: ProjectConfig) -> str:
+    pdfs = _pdf_sources(config)
+    if not pdfs:
+        return "ready"
+    for _, source_id in pdfs:
+        if not _raw_ocr_artifact(config, source_id):
+            repaired = _artifact_for_source(config.root / "sources" / "repaired", source_id, repaired=True)
+            canonical = _artifact_for_source(config.root / "sources" / "canonical", source_id, repaired=True)
+            if not (repaired or canonical):
+                return "ocr_extract"
+    for _, source_id in pdfs:
+        canonical = _artifact_for_source(config.root / "sources" / "canonical", source_id, repaired=True)
+        if canonical or _repair_artifact_complete(config, source_id):
+            continue
+        return "ocr_repair"
+    return "ready"
+
+
+def _skill_checks(config: ProjectConfig) -> list[Check]:
+    return SkillRegistry(config).checks(config)
+
+
+def _required_skill_checks(config: ProjectConfig, capability: str) -> list[Check]:
+    availability = SkillRegistry(config).availability(config, capability)
+    if availability.available:
+        return []
+    return [Check(f"required_skill_{capability}", "block", availability.message)]
+
+
+def _style_references(config: ProjectConfig) -> list[Path]:
+    folder = config.root / "sources" / "style-reference"
+    references = sorted(path for path in folder.glob("*") if path.is_file())
+    for canonical, _, _, source_id in canonical_sources(config):
+        if source_policy(config.root, source_id).get("include_for_style", False) and canonical not in references:
+            references.append(canonical)
+    return references
+
+
+def _next_serial_chapter(config: ProjectConfig) -> str:
+    final = planned_chapter_count(config.root, config.chapter_count)
+    if final is None:
+        return ""
+    calibration = {int(value) for value in config.calibration_chapters}
+    for number in range(1, final + 1):
+        if number in calibration:
+            continue
+        chapter = f"{number:02d}"
+        if is_placeholder(find_chapter(config.root, chapter)):
+            return chapter
+    return ""
+
+
+def _pending_image_requests(config: ProjectConfig) -> list[Path]:
+    requests = sorted((config.root / ".mathbook" / "image-requests").glob("*.md"))
+    review_path = config.root / "logs" / "image-reviews.json"
+    try:
+        reviews = json.loads(review_path.read_text(encoding="utf-8")).get("reviews", {}) if review_path.exists() else {}
+    except json.JSONDecodeError:
+        reviews = {}
+    pending: list[Path] = []
+    for request in requests:
+        output = config.root / "images" / f"{request.stem}.png"
+        if not output.exists():
+            pending.append(request)
+            continue
+        key = output.relative_to(config.root).as_posix()
+        review = reviews.get(key, {})
+        digest = hashlib.sha256(output.read_bytes()).hexdigest()
+        prompt = config.root / str(review.get("prompt", "")) if review.get("prompt") else None
+        if (
+            review.get("status") not in {"passed", "waived"}
+            or review.get("sha256") != digest
+            or not prompt
+            or not prompt.exists()
+        ):
+            pending.append(request)
+    return pending
+
+
+def _figure_request_metadata(request: Path) -> dict[str, str]:
+    metadata: dict[str, str] = {}
+    for line in request.read_text(encoding="utf-8").splitlines():
+        match = re.match(r"^\s*-\s*(Mode|Output|Source asset)\s*:\s*`?([^`]+?)`?\s*$", line, re.IGNORECASE)
+        if match:
+            metadata[match.group(1).lower().replace(" ", "_")] = match.group(2).strip()
+    return metadata
+
+
+def _figure_request_mode(request: Path) -> str:
+    return _figure_request_metadata(request).get("mode", "redraw").lower().replace("_", "-")
+
+
+def _figure_request_output(config: ProjectConfig, request: Path) -> Path:
+    relative = _figure_request_metadata(request).get("output", f"figures/{request.stem}.tex")
+    output = (config.root / relative).resolve()
+    try:
+        output.relative_to(config.root.resolve())
+    except ValueError as exc:
+        raise ValueError(f"figure request output escapes the book repository: {relative}") from exc
+    return output
+
+
+def _figure_request_stage(config: ProjectConfig) -> tuple[str, list[Path]]:
+    requests = sorted((config.root / ".mathbook" / "figure-requests").glob("*.md"))
+    if not requests:
+        return "", []
+    authoring: list[Path] = []
+    for request in requests:
+        figure = _figure_request_output(config, request)
+        if not figure.exists():
+            authoring.append(request)
+    if authoring:
+        return "figure_authoring", authoring
+    return "", []
+
+
+def inspect(config: ProjectConfig) -> ProjectStatus:
+    root = config.root
+    checks: list[Check] = _skill_checks(config)
+    if config.modules.get("book_template", True):
+        template_check = book_template_check(root, config.template)
+        checks.append(template_check)
+        if template_check.status == "block":
+            return ProjectStatus(
+                "template_setup",
+                f"install and wire the registered {config.template} book template",
+                tuple(checks),
+                source=config.source_path,
+            )
+    pdf_stage = _pdf_stage(config)
+    if pdf_stage == "ocr_extract":
+        pending = _pending_pdf(config, "ocr_extract")
+        checks.extend(_required_skill_checks(config, "ocr_extract"))
+        checks.append(Check("ingestion", "block", "PDF has no raw OCR Markdown under sources/ocr-raw/ (legacy sources/raw-ocr/ is also accepted)"))
+        return ProjectStatus("ocr_extract", "produce raw OCR Markdown and extracted images", tuple(checks), source=str(pending or config.source_path))
+    if pdf_stage == "ocr_repair":
+        pending = _pending_pdf(config, "ocr_repair")
+        checks.extend(_required_skill_checks(config, "ocr_repair"))
+        checks.append(Check("ingestion", "block", "raw OCR exists but repaired/canonical text is missing"))
+        return ProjectStatus("ocr_repair", "repair OCR Markdown into canonical text", tuple(checks), source=str(pending or config.source_path))
+
+    if config.modules.get("source_integrity", True):
+        repair_check = repair_integrity_check(config)
+        checks.append(repair_check)
+        if repair_check.status == "block":
+            return ProjectStatus("source_integrity", "repair or validate OCR artifacts before indexing", tuple(checks), source=config.source_path)
+
+    if not kb_ready(config):
+        checks.extend(_required_skill_checks(config, "kb"))
+        checks.append(Check("kb", "block", "local KB units are missing"))
+        return ProjectStatus("kb_build", "build local KB units", tuple(checks), source=config.source_path)
+
+    kb_check = kb_integrity_check(config)
+    checks.append(kb_check)
+    if kb_check.status == "block":
+        return ProjectStatus("kb_integrity", "repair or rebuild invalid KB indexes", tuple(checks), source=config.source_path)
+
+    source_gate = root / "logs" / "human-gates" / "source.md"
+    source_status = gate_status(source_gate)
+    checks.append(Check("source_gate", "pass" if source_status == "approved" else "block", source_status))
+    if source_status != "approved":
+        return ProjectStatus("source_review", "review and approve source gate", tuple(checks), source=config.source_path)
+
+    if _style_references(config):
+        style_check = style_contract_check(config)
+        checks.append(style_check)
+    else:
+        style_check = None
+    if style_check and style_check.status == "block":
+        checks.extend(_required_skill_checks(config, "style"))
+        return ProjectStatus("style_calibration", "extract and calibrate the style constitution", tuple(checks), source=config.source_path)
+
+    outline_gate = root / "logs" / "human-gates" / "outline.md"
+    outline_status = gate_status(outline_gate)
+    checks.append(Check("outline_gate", "pass" if outline_status == "approved" else "block", outline_status))
+    if outline_status != "approved":
+        return ProjectStatus("outline_review", "prepare/review outline", tuple(checks), source=config.source_path)
+
+    figure_stage, pending_figures = _figure_request_stage(config)
+    if pending_figures:
+        if _figure_request_mode(pending_figures[0]) == "redraw":
+            checks.extend(_required_skill_checks(config, "math_figures"))
+        checks.append(Check("figure_requests", "block", f"{len(pending_figures)} A-track figure request(s) are pending at {figure_stage}"))
+        return ProjectStatus(figure_stage, "prepare the next A-track figure asset", tuple(checks), source=config.source_path)
+
+    image_spec = (config.skills or {}).get("decorative_images")
+    pending_images = _pending_image_requests(config)
+    if pending_images and image_spec and image_spec.enabled:
+        checks.extend(_required_skill_checks(config, "decorative_images"))
+        checks.append(Check("image_requests", "block", f"{len(pending_images)} enabled B-track image request(s) are pending"))
+        return ProjectStatus("decorative_image", "generate the next decorative raster image", tuple(checks), source=config.source_path)
+
+    for chapter in config.calibration_chapters:
+        chapter_file = find_chapter(root, chapter)
+        if is_placeholder(chapter_file):
+            checks.extend(enabled_checks(config, chapter))
+            return ProjectStatus(f"chapter_{chapter}_draft", f"draft Chapter {chapter}", tuple(checks), current_chapter=chapter, source=config.source_path)
+        phase = "first-chapter" if chapter == "01" else "chapter"
+        gate = root / "logs" / "human-gates" / f"{phase}-{chapter}.md"
+        status = gate_status(gate, chapter_fingerprint(root, chapter))
+        chapter_checks = enabled_checks(config, chapter)
+        checks.extend(chapter_checks)
+        checks.append(Check(f"chapter_{chapter}_gate", "pass" if status == "approved" else "block", status))
+        if status != "approved" or any(check.status == "block" for check in chapter_checks):
+            return ProjectStatus(f"chapter_{chapter}_review", f"review Chapter {chapter}", tuple(checks), current_chapter=chapter, source=config.source_path)
+
+    next_chapter = _next_serial_chapter(config)
+    final_chapter_count = planned_chapter_count(root, config.chapter_count)
+    if final_chapter_count is not None and not next_chapter:
+        book_checks = enabled_checks(config)
+        checks.extend(book_checks)
+        by_name = {check.name: check for check in book_checks}
+        stage_order = [
+            ("biography", "biography_review", "plan, insert, and review biography material"),
+            ("consistency", "consistency_review", "run a whole-book consistency pass"),
+            ("afterword", "afterword", "draft or refine the backmatter afterword"),
+            ("qr", "qr_review", "add and verify the configured reader follow-up graphic"),
+            ("cover", "cover_authoring" if cover_asset(root) is None else "cover_review", "author or visually review the cover"),
+        ]
+        for module, stage, action in stage_order:
+            check = by_name.get(module)
+            if config.modules.get(module, module == "consistency") and check and check.status == "block":
+                if module == "biography":
+                    stage, _ = biography_stage(config)
+                return ProjectStatus(stage, action, tuple(checks), source=config.source_path)
+        if any(check.status == "block" for check in book_checks):
+            return ProjectStatus("publication_review", "resolve remaining publication checks", tuple(checks), source=config.source_path)
+        return ProjectStatus("complete", "all configured chapters and publication modules are complete", tuple(checks), source=config.source_path)
+    if not next_chapter:
+        checks.extend(enabled_checks(config))
+    action = f"draft Chapter {next_chapter}" if next_chapter else "draft the next requested/planned chapter"
+    return ProjectStatus("serial_ready", action, tuple(checks), current_chapter=next_chapter, source=config.source_path)
+
+
+def _write_blueprint_scaffold(root: Path) -> None:
+    values = {
+        "stage1-blueprint.md": "# Stage 1 Blueprint\n\n- Main spine:\n- Reader contract:\n- Chapter sequence:\n",
+        "shared-contract.md": "# Shared Contract\n\n- Terminology:\n- Notation:\n- Analogy boundaries:\n",
+        "bridge-ledger.md": "# Bridge Ledger\n\n| Chapter | Opens with | Hands to next |\n|---|---|---|\n",
+        "page-budget.md": "# Page Budget\n\n| Chapter | Target pages | Core concept |\n|---|---:|---|\n",
+    }
+    for name, text in values.items():
+        path = root / "blueprint" / name
+        if not path.exists():
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(text, encoding="utf-8")
+
+
+def _write_chapter_workspace(root: Path, chapter: str) -> Path:
+    path = root / "chapters" / f"{chapter}-draft.tex"
+    if not path.exists():
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(
+            f"\\chapter{{Chapter {int(chapter)}}}\n\n% MATHBOOK_PLACEHOLDER: replace through mathbook run.\n",
+            encoding="utf-8",
+        )
+    claims = root / "claims" / f"{chapter}.json"
+    if not claims.exists():
+        claims.parent.mkdir(parents=True, exist_ok=True)
+        claims.write_text(json.dumps({"chapter": chapter, "claims": []}, indent=2) + "\n", encoding="utf-8")
+    book = root / "book.tex"
+    if book.exists():
+        relative = path.relative_to(root).with_suffix("").as_posix()
+        text = book.read_text(encoding="utf-8")
+        if not re.search(rf"\\(?:include|input)\s*\{{\s*{re.escape(relative)}\s*\}}", text):
+            insertion = f"\\include{{{relative}}}\n\n"
+            marker = "\\backmatter"
+            text = text.replace(marker, insertion + marker, 1) if marker in text else text.replace("\\end{document}", insertion + "\\end{document}", 1)
+            book.write_text(text, encoding="utf-8")
+    return path
+
+
+def _query_terms(text: str) -> set[str]:
+    terms = {token.lower() for token in re.findall(r"[A-Za-z][A-Za-z0-9_-]{2,}|[\u4e00-\u9fff]{2,}", text)}
+    cjk = "".join(re.findall(r"[\u4e00-\u9fff]", text))
+    terms.update(cjk[index : index + 2] for index in range(max(0, len(cjk) - 1)))
+    return {term for term in terms if len(term) >= 2}
+
+
+def _chapter_blueprint_section(root: Path, chapter: str) -> str:
+    path = root / "blueprint" / "stage1-blueprint.md"
+    if not path.exists():
+        return ""
+    number = str(int(chapter)) if chapter.isdigit() else chapter
+    text = path.read_text(encoding="utf-8")
+    match = re.search(
+        rf"(?ms)^###\s+0*{re.escape(number)}(?:\.|\s).*?(?=^###\s+\d|\Z)",
+        text,
+    )
+    return match.group(0).strip() if match else ""
+
+
+def _chapter_source_unit_ids(root: Path, chapter: str) -> set[str]:
+    texts = [_chapter_blueprint_section(root, chapter)]
+    for path in (root / "claims" / f"{chapter}.json", find_chapter(root, chapter)):
+        if path and path.exists():
+            texts.append(path.read_text(encoding="utf-8")[:32000])
+    return set(re.findall(r"\bunit-[0-9a-f]+\b", "\n".join(texts), flags=re.IGNORECASE))
+
+
+def _chapter_kb_context(root: Path, chapter: str, limit: int = 10) -> str:
+    explicit_ids = _chapter_source_unit_ids(root, chapter)
+    if explicit_ids:
+        selected: list[tuple[str, dict]] = []
+        for index in sorted((root / "sources" / "kb").glob("*.units.jsonl")):
+            for line in index.read_text(encoding="utf-8").splitlines():
+                try:
+                    unit = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                if str(unit.get("id", "")) in explicit_ids:
+                    selected.append((index.name, unit))
+        return _format_kb_units(selected[:limit])
+
+    query_parts: list[str] = []
+    chapter_file = find_chapter(root, chapter)
+    if chapter_file:
+        query_parts.append(chapter_file.read_text(encoding="utf-8")[:4000])
+    chapter_number = str(int(chapter)) if chapter.isdigit() else chapter
+    for name in ("source-map.md", "narrative-arc.md", "page-budget.md", "stage1-blueprint.md"):
+        path = root / "blueprint" / name
+        if not path.exists():
+            continue
+        lines = path.read_text(encoding="utf-8").splitlines()
+        matching = [line for line in lines if re.search(rf"(?:^|\|)\s*0*{re.escape(chapter_number)}(?:\s|--|\|)", line)]
+        query_parts.extend(matching or lines[:20])
+    terms = _query_terms("\n".join(query_parts))
+    scored: list[tuple[int, str, dict]] = []
+    for index in sorted((root / "sources" / "kb").glob("*.units.jsonl")):
+        for line in index.read_text(encoding="utf-8").splitlines():
+            try:
+                unit = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            haystack = f"{unit.get('heading', '')}\n{unit.get('text', '')}".lower()
+            score = sum(3 if term in str(unit.get("heading", "")).lower() else 1 for term in terms if term in haystack)
+            if score:
+                scored.append((score, index.name, unit))
+    selected = sorted(scored, key=lambda item: (-item[0], item[1], str(item[2].get("id", ""))))[:limit]
+    return _format_kb_units([(index_name, unit) for _, index_name, unit in selected])
+
+
+def _format_kb_units(selected: list[tuple[str, dict]]) -> str:
+    blocks: list[str] = []
+    for index_name, unit in selected:
+        text = str(unit.get("text", "")).strip()
+        if len(text) > 1800:
+            text = text[:1750].rstrip() + "\n[... clipped ...]"
+        blocks.append(
+            f"### {unit.get('id', '')} ({index_name})\n"
+            f"Heading: {unit.get('heading', '')}\n"
+            f"Source: {unit.get('source_file', '')}\n\n{text}"
+        )
+    return "\n\n".join(blocks)
+
+
+def _compile_book(config: ProjectConfig, stage: str) -> None:
+    book = config.root / "book.tex"
+    if not book.exists():
+        return
+    stamp = datetime.now().strftime("%Y%m%d-%H%M%S-%f")
+    run_dir = config.root / ".mathbook" / "builds" / f"{stamp}-{stage}"
+    run_dir.mkdir(parents=True, exist_ok=False)
+    command = "latexmk -xelatex -interaction=nonstopmode -halt-on-error book.tex"
+    completed = subprocess.run(command, cwd=config.root, shell=True, text=True, encoding="utf-8", errors="replace", capture_output=True)
+    (run_dir / "stdout.log").write_text(completed.stdout, encoding="utf-8")
+    (run_dir / "stderr.log").write_text(completed.stderr, encoding="utf-8")
+    (run_dir / "status.json").write_text(json.dumps({
+        "status": "completed" if completed.returncode == 0 else "failed",
+        "command": command,
+        "returncode": completed.returncode,
+    }, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    if completed.returncode:
+        raise subprocess.CalledProcessError(completed.returncode, command)
+
+
+def _afterword_template() -> Path:
+    return Path(__file__).parent / "resources" / "defaults" / "afterword-template.tex"
+
+
+def _prepare_afterword_workspace(config: ProjectConfig) -> Path:
+    """Expose chapter prose to the afterword writer without exposing assets."""
+    workspace = Path(tempfile.mkdtemp(prefix="mathbook-afterword-"))
+    chapters = workspace / "chapters"
+    chapters.mkdir()
+    source_chapters = config.root / "chapters"
+    if source_chapters.exists():
+        for path in sorted(source_chapters.glob("*.tex")):
+            if path.name != "99-afterword.tex":
+                shutil.copy2(path, chapters / path.name)
+    template = _afterword_template()
+    if template.exists():
+        shutil.copy2(template, chapters / "99-afterword.tex")
+    blueprint = workspace / "blueprint"
+    blueprint.mkdir()
+    # These are text-only planning inputs.  In particular, do not copy the
+    # source plan, KB, OCR output, images, or the real book root.
+    for name in ("shared-contract.md", "page-budget.md"):
+        path = config.root / "blueprint" / name
+        if path.exists():
+            shutil.copy2(path, blueprint / name)
+    (workspace / "chapter-map.md").write_text(_book_chapter_map(config.root), encoding="utf-8")
+    (workspace / "AGENTS.md").write_text(
+        "# Scoped afterword workspace\n\n"
+        "Read only the TeX files under chapters/ and the text planning files here.\n"
+        "Write only chapters/99-afterword.tex. Do not inspect parent directories, "
+        "source books, OCR, KB, images, or run Git.\n",
+        encoding="utf-8",
+    )
+    return workspace
+
+
+def run_afterword_scoped(config: ProjectConfig, instruction: str = "", agent_command: str = "") -> None:
+    """Write the afterword in a text-only workspace and copy back one file."""
+    workspace = _prepare_afterword_workspace(config)
+    try:
+        prompt = (
+            "# Standalone MathBook afterword\n\n"
+            f"Book title: {config.title}\n\n"
+            "Read the complete chapter TeX files under `chapters/` to understand the book's route. "
+            "Use `chapter-map.md`, the shared contract, and the provided `chapters/99-afterword.tex` "
+            "template as the required structure. Adapt only the first three paragraphs inside "
+            "`MATHBOOK-ADAPT-START/END`: the production note, the book's mathematical route, "
+            "and the reader's next step. Keep paragraphs 4, 5, 6, and 7 plus the QR block "
+            "unchanged.\n\n"
+            "You may edit exactly `chapters/99-afterword.tex`; do not edit any other file. "
+            "Do not enumerate or read parent directories, source books, OCR/KB files, or any "
+            "image directory. Do not create figures or inspect images. Keep the protected QR "
+            "block if present; the host program will verify and wire it. Do not run Git.\n"
+        )
+        if instruction:
+            prompt += f"\nHuman instruction:\n{instruction}\n"
+        run_agent(config, prompt, "afterword-scoped", agent_command, workdir=workspace)
+        produced = workspace / "chapters" / "99-afterword.tex"
+        if not produced.exists() or "\\chapter" not in produced.read_text(encoding="utf-8"):
+            raise FileNotFoundError("scoped afterword agent did not produce chapters/99-afterword.tex")
+        template = _afterword_template().read_text(encoding="utf-8")
+        produced_text = produced.read_text(encoding="utf-8")
+        protected = re.compile(
+            r"% MATHBOOK-FOLLOW-UP-START.*?% MATHBOOK-FOLLOW-UP-END",
+            flags=re.DOTALL,
+        )
+        template_block = protected.search(template)
+        if template_block:
+            if protected.search(produced_text):
+                produced_text = protected.sub(lambda _match: template_block.group(0), produced_text, count=1)
+            else:
+                produced_text = produced_text.rstrip() + "\n\n" + template_block.group(0) + "\n"
+            produced.write_text(produced_text, encoding="utf-8")
+        target = config.root / "chapters" / "99-afterword.tex"
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(produced, target)
+    finally:
+        shutil.rmtree(workspace, ignore_errors=True)
+
+
+def ensure_afterword_wiring(config: ProjectConfig, qr_path: str = "images/shu-yu-qr.jpg") -> None:
+    """Wire the standalone afterword and insert the explicit follow-up image."""
+    afterword = config.root / "chapters" / "99-afterword.tex"
+    if not afterword.exists():
+        raise FileNotFoundError(afterword)
+    text = afterword.read_text(encoding="utf-8")
+    if "MATHBOOK-FOLLOW-UP-START" in text and qr_path:
+        protected = re.compile(
+            r"(% MATHBOOK-FOLLOW-UP-START.*?\\includegraphics(?:\[[^]]*\])?\{)([^{}]+)(\}.*?% MATHBOOK-FOLLOW-UP-END)",
+            flags=re.DOTALL,
+        )
+        text = protected.sub(lambda match: match.group(1) + qr_path + match.group(3), text, count=1)
+        afterword.write_text(text, encoding="utf-8")
+    elif qr_path:
+        text += (
+            "\n\n% MATHBOOK-FOLLOW-UP-START\n"
+            "\\begin{center}\n\\vspace{1.2em}\n"
+            f"\\includegraphics[width=0.38\\textwidth]{{{qr_path}}}\n\n"
+            "\\vspace{0.6em}\n\\small 微信扫码关注：\\textbf{数语 ShuYu}\n"
+            "\\end{center}\n% MATHBOOK-FOLLOW-UP-END\n"
+        )
+        afterword.write_text(text, encoding="utf-8")
+    book = config.root / "book.tex"
+    if book.exists():
+        book_text = book.read_text(encoding="utf-8")
+        include = r"\include{chapters/99-afterword}"
+        if include not in book_text:
+            if r"\backmatter" not in book_text:
+                book_text = book_text.replace(r"\end{document}", "\\backmatter\n" + include + "\n\\end{document}", 1)
+            else:
+                book_text = book_text.replace(r"\backmatter", "\\backmatter\n" + include, 1)
+            book.write_text(book_text, encoding="utf-8")
+
+
+def _book_chapter_map(root: Path) -> str:
+    rows: list[str] = []
+    for path in sorted((root / "chapters").glob("[0-9]*.tex")):
+        text = path.read_text(encoding="utf-8")
+        title = re.search(r"\\chapter\*?\{([^{}]+)\}", text)
+        sections = re.findall(r"\\section\*?\{([^{}]+)\}", text)
+        row = f"- {path.name}: {title.group(1) if title else '(untitled)'}"
+        if sections:
+            row += " | " + " / ".join(sections[:8])
+        rows.append(row)
+    return "\n".join(rows) or "- No chapters found."
+
+
+def _chapter_blueprint_context(root: Path, chapter: str) -> list[Path | tuple[str, str]]:
+    context: list[Path | tuple[str, str]] = []
+    section = _chapter_blueprint_section(root, chapter)
+    if section:
+        context.append(("blueprint/stage1-blueprint.md (current chapter only)", section))
+    for name in ("page-budget.md", "bridge-ledger.md", "figure-plan.md"):
+        path = root / "blueprint" / name
+        if not path.exists():
+            continue
+        number = str(int(chapter)) if chapter.isdigit() else chapter
+        lines = path.read_text(encoding="utf-8").splitlines()
+        matched = [line for line in lines if re.search(rf"(?:^|\|)\s*(?:A\d+\s*\|\s*)?0*{re.escape(number)}(?:\.|\s|\|)", line)]
+        if matched:
+            context.append((f"blueprint/{name} (current chapter rows)", "\n".join(matched)))
+    shared = root / "blueprint" / "shared-contract.md"
+    if shared.exists():
+        context.append(shared)
+    return context
+
+
+def _task_prompt(config: ProjectConfig, status: ProjectStatus, instruction: str = "") -> str:
+    root = config.root
+    chapter = status.current_chapter
+    parts = [
+        "# MathBook Task",
+        "",
+        f"Book: {config.title}",
+        f"Stage: {status.stage}",
+        f"Action: {status.next_action}",
+        "",
+        "Rules:",
+        f"- Keep the root TeX product on the registered {config.template} template; do not replace its class or preamble wiring.",
+        "- Do not invent unsupported mathematical or historical claims.",
+        "- Update claims/NN.json for factual and mathematical claims.",
+        "- For each A-track figure, choose source-reuse, annotated-source, or redraw. Prefer a suitable licensed/provided source illustration; redraw only when it is missing, illegible, or pedagogically insufficient.",
+        "- Keep every figure asset hash-reviewed and record source provenance. TikZ fragments additionally require standalone compilation.",
+        "- Preserve serial continuity and the product's own blueprint.",
+        "- Follow source roles and constraints from the project initialization prompt; do not invent a universal source policy.",
+        "- Treat the active project's problems.md and current deterministic checks as authoritative. Historical repair experience is advisory and may only be applied after the same symptom is verified in the current artifact.",
+        "- When a page budget is configured, meet it through substantive material appropriate to the project's reader contract (for example explanations, examples, proofs, exercises, or figures where requested), never through blank space, repeated prose, or typography changes.",
+        "- Write chapter prose directly in TeX, keep one chapter per file, and wire it into book.tex.",
+        "- Do not introduce topic-specific structure that is absent from the product repository.",
+    ]
+    stage_contracts = {
+        "source_integrity": "Validate direct canonical OCR or repair only OCR outputs that failed the quality gate. Preserve every page and image anchor; do not advance while FIXME-OCR or missing images remain.",
+        "kb_integrity": "Rebuild or repair indexes for exactly the sources whose source plan sets include_in_kb=true. Use repaired/canonical text, never raw OCR; style routing is independent.",
+        "source_review": "Rewrite logs/human-gates/source.md as a concise evidence-based review of OCR integrity, KB provenance, source roles, missing material, and rights/attribution boundaries. Leave Status pending or revise for human approval.",
+        "consistency_review": "Audit the complete book for notation, terminology, cross-references, chapter continuity, duplicated labels, and structural wiring. Make focused corrections without changing the book's scope.",
+        "biography_plan": "Read the bundled biography skill and create only blueprint/biography-plan.json. Plan the complete unique person set across the whole book before editing any chapter. Reconcile existing biography blocks, choose only chapter-relevant people, and cite factual sources.",
+        "biography_insert": "Read the bundled biography skill and apply the already-valid whole-book plan. Insert each person exactly once using the project's configured format, add stable markers, and write a current plan-hash-bound logs/biography-ledger.json. Do not change the selected people while inserting.",
+        "biography_review": "Audit the completed biography blocks, factual sources, relevance, length, formatting, and no-repeat ledger. Leave logs/human-gates/biography.md pending for human approval.",
+        "afterword": "Draft chapters/99-afterword.tex in the scoped text-only workspace. You may read complete chapter TeX bodies for the summary, but do not enumerate or read source books, KB/OCR outputs, or image directories.",
+        "qr_review": "Add or repair only the explicitly supplied reader follow-up/QR block in chapters/99-afterword.tex. Use only the exact path or destination in the human instruction. Do not search source/OCR/image directories, invent a destination, or generate an unverified code.",
+        "cover_authoring": "Create an editable cover asset according to the project cover brief, wire it through the registered template, and produce a PNG preview. Keep mathematical diagrams verifiable and avoid fake formulas.",
+        "cover_review": "Render the current cover, inspect its PNG, and report defects. Do not mark the human visual review passed yourself.",
+    }
+    if status.stage in stage_contracts:
+        parts.extend(["", "Stage contract:", stage_contracts[status.stage]])
+    if status.stage.startswith("biography_"):
+        parts.extend(["", "## Project biography settings", "", biography_prompt_settings(config)])
+    actionable_checks = [check for check in status.checks if check.status in {"block", "warn"}]
+    if actionable_checks:
+        parts.extend(["", "## Current deterministic checks", ""])
+        parts.extend(f"- {check.status.upper()} {check.name}: {check.message}" for check in actionable_checks)
+    if instruction:
+        parts.extend(["", "Human instruction:", instruction])
+    capability_by_stage = {
+        "ocr_extract": "ocr_extract",
+        "ocr_repair": "ocr_repair",
+        "kb_build": "kb",
+        "style_calibration": "style",
+        "decorative_image": "decorative_images",
+        "biography_plan": "biographies",
+        "biography_insert": "biographies",
+        "biography_review": "biographies",
+    }
+    capability = capability_by_stage.get(status.stage)
+    if status.stage in {"figure_authoring", "figure_review"}:
+        _, figure_requests = _figure_request_stage(config)
+        if figure_requests and _figure_request_mode(figure_requests[0]) == "redraw":
+            capability = "math_figures"
+    if capability:
+        action = SkillRegistry(config).action(config, capability, status.stage)
+        parts.extend(["", "## Capability adapter", "", action.instructions])
+        if action.resource:
+            parts.append(f"Read and follow: {action.resource.as_posix()}")
+    if status.stage in {"figure_authoring", "figure_review"}:
+        _, requests = _figure_request_stage(config)
+        if requests:
+            request = requests[0]
+            parts.extend(["", f"## {request.relative_to(root).as_posix()}", "", request.read_text(encoding="utf-8")])
+            figure_mode = _figure_request_mode(request)
+            figure_output = _figure_request_output(config, request).relative_to(root).as_posix()
+        else:
+            figure_mode = "redraw"
+            figure_output = "figures/<request-stem>.tex"
+        if status.stage == "figure_authoring":
+            if figure_mode == "redraw":
+                parts.extend([
+                    "",
+                    "Authoring contract:",
+                    f"- Author exactly `{figure_output}` and its standalone wrapper.",
+                    "- Run one standalone XeLaTeX compile as a syntax/layout sanity check.",
+                    "- Do not render or inspect a PNG, do not write logs/figure-reviews.json, and do not update claims in this stage.",
+                    "- Do not inspect or author any other pending figure request; stop after this figure compiles.",
+                ])
+            else:
+                parts.extend([
+                    "",
+                    "Source-asset contract:",
+                    f"- This request uses `{figure_mode}`. Prepare exactly `{figure_output}` from the declared source asset; do not invoke OpenTikZ or invent a replacement composition.",
+                    "- Preserve the mathematical content and labels. Crop or annotate only when the request explicitly uses annotated-source mode.",
+                    "- Append a provenance record to logs/figure-provenance.json with source id, source page/figure, original extracted path, output path, and mode.",
+                    "- Do not inspect any other pending request; stop after this asset and provenance record exist.",
+                ])
+        if status.stage == "figure_review":
+            parts.extend([
+                "",
+                "Review contract:",
+                f"- Review exactly `{figure_output}`. Compile/render it first only when it is a TeX fragment; a raster source asset is already its own preview.",
+                "- Inspect the preview with the host image-viewing tool before marking it passed.",
+                f"- Record logs/figure-reviews.json using the `{figure_output}` key, current SHA-256, status passed/waived, and preview path.",
+                "- Any source edit makes the old review stale.",
+            ])
+    if status.stage == "decorative_image":
+        requests = _pending_image_requests(config)
+        if requests:
+            request = requests[0]
+            parts.extend(["", f"## {request.relative_to(root).as_posix()}", "", request.read_text(encoding="utf-8")])
+            parts.extend([
+                "",
+                "Decorative image contract:",
+                f"- Save the final prompt under logs/image-prompts/{request.stem}.md.",
+                f"- Save the actual PNG as images/{request.stem}.png; a prompt without a PNG does not complete the request.",
+                "- Inspect the PNG and record logs/image-reviews.json with the images/<id>.png key, current SHA-256, status passed/waived, and prompt path.",
+                "- Do not place formulas, proof steps, precise diagrams, or factual data in this image.",
+            ])
+    chapter_revision = "Role: chapter-reviser" in instruction
+    if status.stage in {"figure_authoring", "figure_review"}:
+        compact_context = [root / "blueprint" / "shared-contract.md", root / "preamble.tex"]
+        for path in compact_context:
+            if path.exists():
+                parts.extend(["", f"## {path.relative_to(root).as_posix()}", "", path.read_text(encoding="utf-8")[:6000]])
+    elif status.stage in {"afterword", "qr_review"}:
+        parts.extend([
+            "",
+            "## Strict workspace scope",
+            "",
+            "The compact chapter map below is the complete whole-book summary input. Do not open chapter bodies, source books, KB units, OCR outputs, or enumerate images.",
+        ])
+        for relative in (
+            "blueprint/initialization-prompt.md",
+            "blueprint/stage1-blueprint.md",
+            "blueprint/shared-contract.md",
+            "chapters/99-afterword.tex",
+        ):
+            path = root / relative
+            if path.exists():
+                parts.extend(["", f"## {relative}", "", path.read_text(encoding="utf-8")[:12000]])
+    elif chapter_revision and chapter:
+        parts.extend([
+            "",
+            "## Strict workspace scope",
+            "",
+            "The relevant chapter artifacts and source units are embedded below. Do not recursively enumerate the project root, `sources/`, or `.mathbook/`; do not list OCR images. Read another file only when its exact relative path is already named by the current chapter, claim ledger, or a source-reuse figure request.",
+        ])
+        for item in _chapter_blueprint_context(root, chapter):
+            if isinstance(item, tuple):
+                label, text = item
+                parts.extend(["", f"## {label}", "", text[:12000]])
+            elif item.exists():
+                parts.extend(["", f"## {item.relative_to(root).as_posix()}", "", item.read_text(encoding="utf-8")[:12000]])
+    elif chapter and (status.stage.endswith("_draft") or status.stage == "serial_ready"):
+        parts.extend(["", "## Scoped chapter context", ""])
+        initialization = root / "blueprint" / "initialization-prompt.md"
+        if initialization.exists():
+            parts.extend(["", "## blueprint/initialization-prompt.md", "", initialization.read_text(encoding="utf-8")[:8000]])
+        for item in _chapter_blueprint_context(root, chapter):
+            if isinstance(item, tuple):
+                label, text = item
+                parts.extend(["", f"## {label}", "", text[:12000]])
+            elif item.exists():
+                parts.extend(["", f"## {item.relative_to(root).as_posix()}", "", item.read_text(encoding="utf-8")[:12000]])
+    else:
+        for path in sorted((root / "blueprint").glob("*.md")):
+            if path.exists():
+                parts.extend(["", f"## {path.relative_to(root).as_posix()}", "", path.read_text(encoding="utf-8")[:12000]])
+    if status.stage in {"consistency_review", "biography_plan", "biography_insert", "biography_review", "afterword", "qr_review", "cover_authoring", "cover_review"}:
+        parts.extend(["", "## Book chapter map", "", _book_chapter_map(root)])
+    if chapter:
+        previous_number = int(chapter) - 1 if chapter.isdigit() else 0
+        previous = find_chapter(root, f"{previous_number:02d}") if previous_number > 0 else None
+        if previous:
+            previous_text = previous.read_text(encoding="utf-8")
+            if len(previous_text) > 7000:
+                previous_text = previous_text[:1200].rstrip() + "\n\n[... middle omitted ...]\n\n" + previous_text[-4800:].lstrip()
+            parts.extend(["", f"## Previous chapter: {previous.relative_to(root).as_posix()}", "", previous_text])
+        current = find_chapter(root, chapter)
+        if current:
+            parts.extend(["", f"## {current.relative_to(root).as_posix()}", "", current.read_text(encoding="utf-8")[:24000]])
+        claims = root / "claims" / f"{chapter}.json"
+        if claims.exists():
+            parts.extend(["", f"## {claims.relative_to(root).as_posix()}", "", claims.read_text(encoding="utf-8")[:16000]])
+        kb_context = _chapter_kb_context(root, chapter)
+        if kb_context:
+            parts.extend(["", "## Relevant source-anchored KB units", "", kb_context])
+    experience_query = "\n".join([
+        status.stage,
+        status.next_action,
+        instruction,
+        *[check.message for check in status.checks],
+        find_chapter(root, chapter).read_text(encoding="utf-8")[:4000]
+        if chapter and find_chapter(root, chapter) else "",
+    ])
+    try:
+        experience = relevant_experience(config, experience_query)
+    except (OSError, ValueError):
+        experience = ""
+    if experience:
+        parts.extend(["", "## Historical repair experience", "", experience])
+    if status.stage == "repair" and instruction:
+        parts.extend([
+            "",
+            "## Current case priority",
+            "",
+            instruction,
+            "",
+            "Resolve this current problems.md issue. Use historical experience only after verifying that it matches the current artifact.",
+        ])
+    return "\n".join(parts).rstrip() + "\n"
+
+
+def _role_prompt(config: ProjectConfig, status: ProjectStatus, role: str, instruction: str = "") -> str:
+    contracts = {
+        "outline-planner": "Build or revise the complete Stage 1 route from all repaired KB sources and the reader contract.",
+        "writer": "Draft or revise the chapter as publication TeX and update its claim ledger.",
+        "chapter-reviser": (
+            "Apply the human review instruction to the current chapter, updating its prose, claims, and figure requests without changing unrelated chapters. "
+            "If the human explicitly identifies a book-wide recurring problem, record that project-specific constraint in the appropriate existing blueprint contract or figure plan so later chapters inherit it; do not convert local feedback into universal MathBook policy. "
+            "For missing figures, request or create pedagogically necessary A-track geometry figures and wire only assets that satisfy the existing provenance and review contract. "
+            "Treat the decision already recorded in blueprint/figure-plan.md as authoritative: when it is redraw, create an original diagram without browsing OCR/source image directories; only locate a specific source image for source-reuse or annotated-source. "
+            "Work from the current chapter, its claim ledger, its explicit blueprint section, its existing chapter figures, and the source units embedded in this prompt. Do not recursively enumerate the workspace, sources/, or .mathbook/, and do not list OCR image assets."
+        ),
+        "claim-reviewer": "Audit every mathematical/factual claim against local KB units; repair traceability without polishing style.",
+        "pedagogy-critic": "Repair the reader path, motivation, examples, formal detail, practice material, and chapter bridge wherever the project reader contract calls for them.",
+        "style-editor": "Edit for the product style contract without changing mathematical content or source meaning.",
+        "figure-planner": "Identify necessary A-track figures and choose source-reuse, annotated-source, or redraw for each. Prefer suitable source teaching illustrations, require provenance for reuse, and reserve editable redraws for missing or inadequate material.",
+        "source-reviewer": "Audit repaired sources, KB provenance, source roles, gaps, and rights boundaries; write the source gate for human decision.",
+        "afterword-writer": "Write or revise the optional afterword from complete chapter TeX bodies in the scoped workspace. Do not enumerate or read source books, KB/OCR outputs, or image directories; preserve explicitly protected follow-up copy.",
+        "cover-designer": "Design and implement an editable cover according to the project cover brief and registered template, with no fake mathematics.",
+        "book-editor": "Run a focused whole-book consistency and delivery pass without expanding scope.",
+        "historian": "Prepare sourced mathematician/history material and mark unresolved facts instead of inventing them.",
+    }
+    role_instruction = contracts.get(role, f"Execute the {role} responsibility for this stage.")
+    combined = f"Role: {role}\nRole contract: {role_instruction}"
+    if instruction:
+        combined += f"\n\nAdditional human instruction:\n{instruction}"
+    return _task_prompt(config, status, combined)
+
+
+def _run_role_chain(
+    config: ProjectConfig,
+    status: ProjectStatus,
+    roles: tuple[str, ...],
+    agent_command: str,
+    instruction: str = "",
+) -> None:
+    for role in roles:
+        run_agent(config, _role_prompt(config, status, role, instruction), f"{status.stage}-{role}", agent_command)
+
+
+def run_next(
+    config: ProjectConfig,
+    agent_command: str = "",
+    chapter: str = "",
+    instruction: str = "",
+    roles: tuple[str, ...] | None = None,
+    force_stage: str = "",
+) -> ProjectStatus:
+    status = inspect(config)
+    root = config.root
+    if force_stage:
+        actions = {
+            "cover_authoring": "author the standalone cover",
+            "cover_review": "review the standalone cover",
+            "afterword": "write the standalone afterword",
+            "qr_review": "add or verify the explicitly configured QR block",
+        }
+        if force_stage not in actions:
+            raise ValueError(f"unsupported forced workflow stage: {force_stage}")
+        status = ProjectStatus(force_stage, actions[force_stage], status.checks, source=config.source_path)
+    if status.stage == "ocr_extract":
+        if SkillRegistry(config).availability(config, "ocr_extract").available:
+            _run_ocr_extract(config)
+        else:
+            _write_skill_task(config, status, instruction)
+        return inspect(config)
+    if status.stage == "template_setup":
+        from .templates import ensure_book_template
+
+        ensure_book_template(config.root, config.template)
+        return inspect(config)
+    if status.stage == "ocr_repair":
+        effective_command = agent_command or config.agent.command
+        if not effective_command:
+            _write_skill_task(config, status, instruction)
+            return inspect(config)
+        _run_gpt_ocr_repair(config, effective_command)
+        return inspect(config)
+    if status.stage == "afterword":
+        effective_command = agent_command or config.agent.command
+        if not effective_command:
+            _write_skill_task(config, status, instruction)
+            return inspect(config)
+        run_afterword_scoped(config, instruction, effective_command)
+        return inspect(config)
+    if status.stage == "qr_review":
+        qr_path = "images/shu-yu-qr.jpg"
+        match = re.search(r"(?:path|destination)\s*:\s*`([^`]+)`", instruction, flags=re.IGNORECASE)
+        if match:
+            qr_path = match.group(1).strip()
+        ensure_afterword_wiring(config, qr_path)
+        _compile_book(config, status.stage)
+        return inspect(config)
+    if status.stage == "kb_build":
+        SkillRegistry(config).action(config, "kb", "kb_build")
+        build_units(config)
+        return inspect(config)
+    if status.stage == "kb_integrity":
+        SkillRegistry(config).action(config, "kb", "kb_integrity")
+        build_units(config)
+        return inspect(config)
+    if status.stage == "source_integrity":
+        effective_command = agent_command or config.agent.command
+        if not effective_command:
+            _write_skill_task(config, status, instruction)
+            return inspect(config)
+        run_agent(config, _task_prompt(config, status, instruction), status.stage, effective_command)
+        return inspect(config)
+    if status.stage == "source_review":
+        gate = root / "logs" / "human-gates" / "source.md"
+        if not gate.exists():
+            write_gate(gate, config.title, "source")
+        effective_command = agent_command or config.agent.command
+        if effective_command:
+            _run_role_chain(config, status, roles or config.source_review_roles, effective_command, instruction)
+        return inspect(config)
+    if status.stage == "outline_review":
+        _write_blueprint_scaffold(root)
+        gate = root / "logs" / "human-gates" / "outline.md"
+        if not gate.exists():
+            write_gate(gate, config.title, "outline")
+        human_status = gate_status(gate)
+        effective_command = agent_command or config.agent.command
+        if effective_command:
+            _run_role_chain(config, status, roles or config.outline_roles, effective_command, instruction)
+            # Role agents may edit the review document, but only the explicit
+            # `mathbook gate` command is allowed to make a human gate approved.
+            if human_status in {"pending", "revise", "rejected"} and gate_status(gate) == "approved":
+                set_gate_status(gate, human_status, "Role-chain output cannot approve a human gate; human decision remains required.")
+        return inspect(config)
+    if status.stage in {"consistency_review", "biography_plan", "biography_insert", "biography_review", "afterword", "qr_review", "cover_authoring", "cover_review"}:
+        if status.stage == "biography_review":
+            gate = root / "logs" / "human-gates" / "biography.md"
+            if not gate.exists():
+                write_gate(gate, config.title, "biography", biography_fingerprint(root))
+        effective_command = agent_command or config.agent.command
+        if not effective_command:
+            _write_skill_task(config, status, instruction)
+            return inspect(config)
+        defaults = {
+            "consistency_review": config.consistency_roles,
+            "biography_review": config.biography_roles,
+            "biography_plan": ("historian",),
+            "biography_insert": config.biography_roles,
+            "afterword": config.afterword_roles,
+            "qr_review": ("afterword-writer",),
+            "cover_authoring": config.cover_roles,
+            "cover_review": ("cover-designer",),
+        }
+        _run_role_chain(config, status, roles or defaults[status.stage], effective_command, instruction)
+        if status.stage in {"consistency_review", "biography_insert", "afterword", "qr_review", "cover_authoring", "cover_review"}:
+            _compile_book(config, status.stage)
+        return inspect(config)
+    if status.stage in {"style_calibration", "figure_authoring", "figure_review", "decorative_image"}:
+        if not (agent_command or config.agent.command):
+            _write_skill_task(config, status, instruction)
+            return inspect(config)
+        prompt = _task_prompt(config, status, instruction)
+        run_agent(config, prompt, status.stage, agent_command)
+        return inspect(config)
+    if status.stage.endswith("_draft"):
+        _write_chapter_workspace(root, status.current_chapter)
+    elif status.stage == "serial_ready" and (chapter or status.current_chapter):
+        target = (chapter or status.current_chapter).zfill(2)
+        _write_chapter_workspace(root, target)
+        status = ProjectStatus(f"chapter_{target}_draft", f"draft Chapter {target}", status.checks, current_chapter=target, source=status.source)
+    elif status.stage == "serial_ready":
+        return status
+
+    effective_command = agent_command or config.agent.command
+    if not effective_command:
+        task_dir = root / ".mathbook" / "tasks"
+        task_dir.mkdir(parents=True, exist_ok=True)
+        stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+        (task_dir / f"{stamp}-{status.stage}.md").write_text(_task_prompt(config, status, instruction), encoding="utf-8")
+        return inspect(config)
+
+    if status.stage.endswith("_draft"):
+        _run_role_chain(config, status, roles or config.chapter_roles, effective_command, instruction)
+        _compile_book(config, status.stage)
+    else:
+        prompt = _task_prompt(config, status, instruction)
+        run_agent(config, prompt, status.stage, agent_command)
+    refreshed = inspect(config)
+    if status.current_chapter and not is_placeholder(find_chapter(root, status.current_chapter)):
+        quality_blocks = [
+            check for check in refreshed.checks
+            if check.status == "block" and check.name != f"chapter_{status.current_chapter}_gate"
+        ]
+        if not quality_blocks:
+            phase = "first-chapter" if status.current_chapter == "01" else "chapter"
+            gate = root / "logs" / "human-gates" / f"{phase}-{status.current_chapter}.md"
+            write_gate(gate, config.title, "chapter", chapter_fingerprint(root, status.current_chapter))
+            refreshed = inspect(config)
+    return refreshed
+
+
+def draft_chapter_once(
+    config: ProjectConfig,
+    chapter: str,
+    agent_command: str = "",
+    instruction: str = "",
+    roles: tuple[str, ...] | None = None,
+    force: bool = False,
+) -> ProjectStatus:
+    """Draft one explicit chapter without treating earlier pending chapter gates as approval."""
+    target = chapter.zfill(2)
+    baseline = inspect(config)
+    required_gates = {check.name: check.status for check in baseline.checks}
+    if required_gates.get("source_gate") != "pass" or required_gates.get("outline_gate") != "pass":
+        raise ValueError("source and outline gates must be approved before batch chapter drafting")
+
+    existing = find_chapter(config.root, target)
+    if existing and not is_placeholder(existing) and not force:
+        if target in config.calibration_chapters:
+            gate = config.root / "logs" / "human-gates" / f"{'first-chapter' if target == '01' else 'chapter'}-{target}.md"
+            if not gate.exists():
+                write_gate(gate, config.title, "chapter", chapter_fingerprint(config.root, target))
+        return inspect(config)
+
+    _write_chapter_workspace(config.root, target)
+    status = ProjectStatus(
+        f"chapter_{target}_draft",
+        f"draft Chapter {target}",
+        baseline.checks,
+        current_chapter=target,
+        source=baseline.source or config.source_path,
+    )
+    effective_command = agent_command or config.agent.command
+    if not effective_command:
+        task_dir = config.root / ".mathbook" / "tasks"
+        task_dir.mkdir(parents=True, exist_ok=True)
+        stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+        (task_dir / f"{stamp}-{status.stage}.md").write_text(_task_prompt(config, status, instruction), encoding="utf-8")
+        return inspect(config)
+
+    _run_role_chain(config, status, roles or config.chapter_roles, effective_command, instruction)
+    _compile_book(config, status.stage)
+    chapter_file = find_chapter(config.root, target)
+    if chapter_file and not is_placeholder(chapter_file) and target in config.calibration_chapters:
+        phase = "first-chapter" if target == "01" else "chapter"
+        gate = config.root / "logs" / "human-gates" / f"{phase}-{target}.md"
+        if not gate.exists():
+            write_gate(gate, config.title, "chapter", chapter_fingerprint(config.root, target))
+    return inspect(config)
+
+
+def _run_ocr_extract(config: ProjectConfig) -> None:
+    spec = config.skills.get("ocr_extract")
+    command = spec.command if spec else ""
+    pdf = _pending_pdf(config, "ocr_extract")
+    if pdf is None:
+        return
+    source_id = next((item_id for item_pdf, item_id in _pdf_sources(config) if item_pdf == pdf), pdf.stem)
+    multi = len(_pdf_sources(config)) > 1
+    raw_dir = config.root / "sources" / "ocr-raw" / source_id if multi else config.root / "sources" / "ocr-raw"
+    images_dir = config.root / "sources" / "ocr-images" / source_id if multi else config.root / "sources" / "ocr-images"
+    raw_dir.mkdir(parents=True, exist_ok=True)
+    images_dir.mkdir(parents=True, exist_ok=True)
+    env = __import__("os").environ.copy()
+    env.update({
+        "MATHBOOK_PDF": str(pdf),
+        "MATHBOOK_OCR_RAW_DIR": str(raw_dir),
+        "MATHBOOK_OCR_IMAGES_DIR": str(images_dir),
+        "MATHBOOK_OCR_NAME": source_id,
+    })
+    if command:
+        subprocess.run(command, cwd=config.root, shell=True, env=env, check=True)
+    else:
+        action = SkillRegistry(config).action(config, "ocr_extract", "ocr_extract")
+        if action.resource is None:
+            raise ValueError("OCR extraction tool is unavailable.")
+        staging = config.root / ".mathbook" / "ocr-staging"
+        subprocess.run(
+            [sys.executable, str(action.resource), str(pdf), "--out", str(staging), "--name", source_id],
+            cwd=action.resource.parents[1], env=env, check=True,
+        )
+        produced = staging / source_id
+        markdown = produced / f"{source_id}.md"
+        if markdown.exists():
+            __import__("shutil").copy2(markdown, raw_dir / markdown.name)
+        # Preserve the asset root used by Markdown (`imgs/` in current
+        # PaddleOCR output, `images/` in older output).
+        for asset_name in ("imgs", "images", "figures"):
+            produced_images = produced / asset_name
+            if not produced_images.exists():
+                continue
+            for source in produced_images.rglob("*"):
+                if source.is_file():
+                    target = images_dir / asset_name / source.relative_to(produced_images)
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    __import__("shutil").copy2(source, target)
+    if not _text_files(raw_dir):
+        raise FileNotFoundError(f"OCR command completed but produced no Markdown under {raw_dir}")
+    _promote_quality_ocr(config, source_id)
+
+
+def _write_skill_task(config: ProjectConfig, status: ProjectStatus, instruction: str = "") -> Path:
+    task_dir = config.root / ".mathbook" / "tasks"
+    task_dir.mkdir(parents=True, exist_ok=True)
+    path = task_dir / f"skill-{status.stage}.md"
+    path.write_text(_task_prompt(config, status, instruction), encoding="utf-8")
+    return path
+
+
+def _run_gpt_ocr_repair(config: ProjectConfig, agent_command: str) -> None:
+    registry = SkillRegistry(config)
+    action = registry.action(config, "ocr_repair", "ocr_repair")
+    if action.resource is None:
+        raise FileNotFoundError("OCR repair tool is unavailable")
+    pdf = _pending_pdf(config, "ocr_repair")
+    if pdf is None:
+        return
+    source_id = next((item_id for item_pdf, item_id in _pdf_sources(config) if item_pdf == pdf), pdf.stem)
+    raw = _raw_ocr_artifact(config, source_id)
+    if raw is None:
+        raise FileNotFoundError(f"No raw OCR Markdown for {pdf.name}")
+    images_root = _ocr_images_dir(config, source_id)
+    images_root.mkdir(parents=True, exist_ok=True)
+    # Recover assets left by an OCR run made before MathBook preserved the
+    # PaddleOCR `imgs/` root.
+    staging = config.root / ".mathbook" / "ocr-staging" / source_id
+    for asset_name in ("imgs", "images", "figures"):
+        staged = staging / asset_name
+        target = images_root / asset_name
+        if staged.exists() and not target.exists():
+            shutil.copytree(staged, target, dirs_exist_ok=True)
+    images = next(
+        (images_root / name for name in ("imgs", "images", "figures") if (images_root / name).exists()),
+        images_root,
+    )
+    resource_root = action.resource.parents[1]
+    guide = resource_root / "contracts" / "ocr-repair-guide.md"
+    if not guide.exists():
+        raise FileNotFoundError("OCR repair guide is unavailable")
+    out_dir = config.root / "sources" / "repaired" / source_id if len(_pdf_sources(config)) > 1 else config.root / "sources" / "repaired"
+    command = [
+        sys.executable,
+        str(action.resource),
+        "--pdf", str(pdf),
+        "--raw-md", str(raw),
+        "--images-dir", str(images),
+        "--guide", str(guide),
+        "--out-dir", str(out_dir),
+        "--name", source_id,
+        "--mode", "local-then-agent",
+        "--agent-command", agent_command,
+    ]
+    subprocess.run(command, cwd=config.root, check=True)
+
+
+def _validate_repair(config: ProjectConfig, stage: str) -> None:
+    lint = tex_lint_check(config)
+    if lint.status == "block":
+        raise RuntimeError(f"repair postcondition failed: {lint.message}")
+    _compile_book(config, stage)
+
+
+def fix_next(config: ProjectConfig, agent_command: str = "", issue_id: str = "") -> tuple[ProjectStatus, str]:
+    parsed = parse_problem_inbox(config.root)
+    previous = load_issue_registry(config.root)
+    issues = [replace(issue, status=str(previous.get(issue.id, {}).get("status", issue.status))) for issue in parsed]
+    active = [issue for issue in issues if issue.status == "open"]
+    registry = write_issue_registry(config.root, issues)
+    selected = next((issue for issue in active if issue.id == issue_id), None) if issue_id else (active[0] if active else None)
+    if selected is None:
+        available = ", ".join(issue.id for issue in active)
+        message = f"Unknown or inactive issue id: {issue_id}. Active: {available}" if issue_id else "No active problem issues."
+        return inspect(config), message
+    message = f"Repair {selected.id}"
+    if selected.chapter:
+        message += f" in Chapter {selected.chapter}"
+    message += f": {selected.text}"
+    repair_status = ProjectStatus(
+        "repair",
+        message,
+        inspect(config).checks,
+        current_chapter=selected.chapter,
+        source=config.source_path,
+    )
+    deterministic_rules = matching_repair_rules(config.root, selected.text)
+    if deterministic_rules:
+        originals = {
+            path: path.read_bytes()
+            for path in [config.root / "book.tex", *sorted((config.root / "chapters").glob("*.tex")), *sorted((config.root / "figures").rglob("*.tex"))]
+            if path.exists()
+        }
+        try:
+            changed, replacements = apply_repair_rules(config.root, deterministic_rules)
+            _validate_repair(config, "repair-validation")
+        except Exception:
+            for path, content in originals.items():
+                path.write_bytes(content)
+            raise
+        issues = [replace(issue, status="resolved") if issue.id == selected.id else issue for issue in issues]
+        registry = write_issue_registry(config.root, issues)
+        files = ", ".join(path.relative_to(config.root).as_posix() for path in changed) or "none"
+        registry = annotate_issue_resolution(
+            config.root,
+            selected.id,
+            f"Applied project repair rules {', '.join(str(rule.get('id', '')) for rule in deterministic_rules)}; replacements={replacements}; files={files}.",
+            "Configured TeX lint passed and the book build completed.",
+        )
+        return inspect(config), f"{message}\nDeterministic TeX repair: replacements={replacements}, files={files}\nRegistry: {registry}"
+    if agent_command or config.agent.command:
+        run_agent(config, _task_prompt(config, repair_status, message), "repair", agent_command)
+        _validate_repair(config, "repair-validation")
+        issues = [replace(issue, status="resolved") if issue.id == selected.id else issue for issue in issues]
+        registry = write_issue_registry(config.root, issues)
+        registry = annotate_issue_resolution(
+            config.root,
+            selected.id,
+            "Applied a focused repair with the configured agent.",
+            "Configured TeX lint passed and the book build completed.",
+        )
+    else:
+        task_dir = config.root / ".mathbook" / "tasks"
+        task_dir.mkdir(parents=True, exist_ok=True)
+        (task_dir / f"repair-{selected.id}.md").write_text(
+            _task_prompt(config, repair_status, message),
+            encoding="utf-8",
+        )
+    return inspect(config), f"{message}\nRegistry: {registry}"

@@ -1,0 +1,49 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "MathBook biography plan",
+  "type": "object",
+  "required": ["version", "settings", "people"],
+  "properties": {
+    "version": {"const": 1},
+    "settings": {
+      "type": "object",
+      "required": ["target_count", "min_length", "max_length", "length_unit", "format"],
+      "properties": {
+        "target_count": {"type": "integer", "minimum": 1},
+        "min_length": {"type": "integer", "minimum": 1},
+        "max_length": {"type": "integer", "minimum": 1},
+        "length_unit": {"type": "string", "minLength": 1},
+        "format": {
+          "type": "object",
+          "required": ["environment", "title_template"],
+          "properties": {
+            "environment": {"type": "string", "pattern": "^[A-Za-z][A-Za-z0-9*@-]*$"},
+            "title_template": {"type": "string", "minLength": 1}
+          },
+          "additionalProperties": true
+        },
+        "placement_rules": {"type": "string"}
+      },
+      "additionalProperties": true
+    },
+    "people": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["person_id", "name", "chapter", "placement", "relevance", "sources", "status"],
+        "properties": {
+          "person_id": {"type": "string", "pattern": "^[a-z0-9][a-z0-9-]*$"},
+          "name": {"type": "string", "minLength": 1},
+          "aliases": {"type": "array", "items": {"type": "string", "minLength": 1}},
+          "chapter": {"type": "string", "pattern": "^[0-9]{2}$"},
+          "placement": {"type": "string", "minLength": 1},
+          "relevance": {"type": "string", "minLength": 1},
+          "sources": {"type": "array", "minItems": 1, "items": {"type": "string", "minLength": 1}},
+          "status": {"enum": ["planned", "inserted", "reviewed"]}
+        },
+        "additionalProperties": true
+      }
+    }
+  },
+  "additionalProperties": true
+}

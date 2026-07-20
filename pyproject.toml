@@ -1,0 +1,31 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "mathbook-agent"
+version = "0.2.0"
+description = "A reusable, human-gated agent workflow for mathematical books"
+requires-python = ">=3.11"
+dependencies = ["requests>=2.31"]
+
+[project.scripts]
+mathbook = "mathbook.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+mathbook = [
+  "resources/**/*",
+  "resources/skills/opentikz/.claude-plugin/*.json",
+]
+
+[tool.setuptools.exclude-package-data]
+mathbook = [
+  "resources/**/__pycache__/*",
+  "resources/**/*.pyc",
+  "resources/skills/gpt-image-2/outputs/*",
+  "resources/skills/gpt-image-2/outputs/*.png",
+  "resources/skills/gpt-image-2/scripts/gpt_image.py",
+]

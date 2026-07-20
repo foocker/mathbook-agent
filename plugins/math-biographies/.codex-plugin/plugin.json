@@ -1,0 +1,18 @@
+{
+  "name": "math-biographies",
+  "version": "0.1.0",
+  "description": "Plan, insert, source, and de-duplicate chapter-relevant mathematician biographies across a mathematical book.",
+  "author": {
+    "name": "MathBook"
+  },
+  "skills": "./skills/",
+  "interface": {
+    "displayName": "Math Biographies",
+    "shortDescription": "Add sourced, non-repeating biographies to relevant chapters.",
+    "longDescription": "Creates a whole-book person plan before editing chapters, inserts project-formatted biographies, records a source-aware ledger, and prevents repeated people.",
+    "developerName": "MathBook",
+    "category": "Education",
+    "capabilities": ["biography-planning", "chapter-insertion", "source-ledger"],
+    "defaultPrompt": "Plan and insert sourced mathematician biographies using this book's own format and placement rules."
+  }
+}

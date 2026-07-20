@@ -1,0 +1,17 @@
+.venv/
+__pycache__/
+*.py[cod]
+build/
+dist/
+*.egg-info/
+.pytest_cache/
+.coverage
+test-output.log
+.tmp-wheel/
+.mathbook/
+.codex/
+.env
+.env.*
+!.env.example
+*.log
+src/mathbook/resources/skills/gpt-image-2/outputs/
