@@ -7,11 +7,55 @@ from pathlib import Path
 
 FIGURE_INPUT_RE = re.compile(r"\\input\{(figures/[^}]+)\}")
 IMAGE_INPUT_RE = re.compile(r"\\includegraphics(?:\[[^\]]*\])?\{([^}]+)\}")
+CANONICAL_CHAPTER_HEADING_RE = re.compile(r"(?m)^###\s+(\d{2})\.\s+(\S.*)$")
+LEGACY_CHINESE_CHAPTER_HEADING_RE = re.compile(r"(?m)^###\s+\u7b2c\s*0*(\d+)\s*\u7ae0\s+(\S.*)$")
+LEGACY_NUMBERED_CHAPTER_HEADING_RE = re.compile(r"(?m)^###\s+(\d+)\.\s+(\S.*)$")
 
 
 def find_chapter(root: Path, chapter: str) -> Path | None:
     matches = sorted((root / "chapters").glob(f"{chapter}*.tex"))
     return matches[0] if matches else None
+
+
+def normalize_blueprint_chapter_headings(root: Path) -> int:
+    """Migrate recognized chapter headings to `### NN. Title`."""
+    path = root / "blueprint" / "stage1-blueprint.md"
+    if not path.exists():
+        return 0
+    text = path.read_text(encoding="utf-8")
+    changed = 0
+
+    def replace(match: re.Match[str]) -> str:
+        nonlocal changed
+        changed += 1
+        return f"### {int(match.group(1)):02d}. {match.group(2).strip()}"
+
+    normalized = LEGACY_CHINESE_CHAPTER_HEADING_RE.sub(replace, text)
+    normalized = LEGACY_NUMBERED_CHAPTER_HEADING_RE.sub(
+        lambda match: match.group(0) if len(match.group(1)) == 2 else replace(match),
+        normalized,
+    )
+    if normalized != text:
+        path.write_text(normalized, encoding="utf-8")
+    return changed
+
+
+def canonical_blueprint_chapters(root: Path) -> list[tuple[int, str]]:
+    path = root / "blueprint" / "stage1-blueprint.md"
+    if not path.exists():
+        return []
+    return [
+        (int(number), title.strip())
+        for number, title in CANONICAL_CHAPTER_HEADING_RE.findall(path.read_text(encoding="utf-8"))
+    ]
+
+
+def canonical_blueprint_chapter_count(root: Path) -> int | None:
+    chapters = canonical_blueprint_chapters(root)
+    numbers = [number for number, _ in chapters]
+    if not numbers:
+        return None
+    return numbers[-1] if numbers == list(range(1, numbers[-1] + 1)) else None
 
 
 def planned_chapter_count(root: Path, configured: int | None = None) -> int | None:
@@ -21,16 +65,22 @@ def planned_chapter_count(root: Path, configured: int | None = None) -> int | No
     numbers: set[int] = set()
     blueprint = root / "blueprint" / "stage1-blueprint.md"
     if blueprint.exists():
-        numbers.update(
-            int(value)
-            for value in re.findall(r"(?m)^###\s+0*(\d+)\s*(?:\.|\s)", blueprint.read_text(encoding="utf-8"))
-        )
+        text = blueprint.read_text(encoding="utf-8")
+        numbers.update(number for number, _ in canonical_blueprint_chapters(root))
+        for pattern in (
+            r"(?m)^#{2,6}\s+\u7b2c\s*0*(\d+)\s*\u7ae0(?:\s|$)",
+            r"(?m)^#{2,6}\s+0*(\d+)\s*(?:[.)\u3001:]|\s)",
+        ):
+            numbers.update(int(value) for value in re.findall(pattern, text))
     if not numbers:
         budget = root / "blueprint" / "page-budget.md"
         if budget.exists():
             numbers.update(
                 int(value)
-                for value in re.findall(r"(?m)^\|\s*0*(\d+)\s*(?:\.|\|)", budget.read_text(encoding="utf-8"))
+                for value in re.findall(
+                    r"(?m)^\|\s*(?:\u7b2c\s*)?0*(\d+)(?:\s*\u7ae0)?(?:\s+[^|]*)?\|",
+                    budget.read_text(encoding="utf-8"),
+                )
             )
     if not numbers:
         return None

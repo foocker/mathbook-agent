@@ -11,7 +11,7 @@ from dataclasses import replace
 from datetime import datetime
 from pathlib import Path
 
-from .artifacts import chapter_fingerprint, find_chapter, is_placeholder, planned_chapter_count
+from .artifacts import chapter_fingerprint, find_chapter, is_placeholder, normalize_blueprint_chapter_headings, planned_chapter_count
 from .biographies import biography_fingerprint, biography_prompt_settings, biography_stage
 from .checks import book_template_check, cover_asset, kb_integrity_check, repair_integrity_check, style_contract_check, tex_lint_check
 from .config import load_config
@@ -27,6 +27,7 @@ from .ocr_quality import assess_markdown, write_quality_report
 from .runner import run_agent
 from .skills import SkillRegistry
 from .source_routing import pdf_sources_requiring_ocr
+from .source_audit import source_fingerprint, write_source_audit_summary
 
 
 def _text_files(folder: Path) -> list[Path]:
@@ -292,7 +293,15 @@ def inspect(config: ProjectConfig) -> ProjectStatus:
         return ProjectStatus("kb_integrity", "repair or rebuild invalid KB indexes", tuple(checks), source=config.source_path)
 
     source_gate = root / "logs" / "human-gates" / "source.md"
+    # Legacy gates may predate source fingerprints. They remain readable for
+    # compatibility; any KB rebuild below invalidates their approval.
     source_status = gate_status(source_gate)
+    if source_status == "approved" and source_gate.exists() and re.search(
+        r"^Artifact-Fingerprint:\s*[0-9a-f]{64}",
+        source_gate.read_text(encoding="utf-8"),
+        flags=re.IGNORECASE | re.MULTILINE,
+    ):
+        source_status = gate_status(source_gate, source_fingerprint(config))
     checks.append(Check("source_gate", "pass" if source_status == "approved" else "block", source_status))
     if source_status != "approved":
         return ProjectStatus("source_review", "review and approve source gate", tuple(checks), source=config.source_path)
@@ -370,7 +379,12 @@ def inspect(config: ProjectConfig) -> ProjectStatus:
 
 def _write_blueprint_scaffold(root: Path) -> None:
     values = {
-        "stage1-blueprint.md": "# Stage 1 Blueprint\n\n- Main spine:\n- Reader contract:\n- Chapter sequence:\n",
+        "stage1-blueprint.md": (
+            "# Stage 1 Blueprint\n\n"
+            "<!-- Chapter headings MUST use exactly: ### NN. Title (for example, ### 01. Foundations). "
+            "Use two-digit contiguous numbering starting at 01. -->\n\n"
+            "- Main spine:\n- Reader contract:\n- Chapter sequence:\n"
+        ),
         "shared-contract.md": "# Shared Contract\n\n- Terminology:\n- Notation:\n- Analogy boundaries:\n",
         "bridge-ledger.md": "# Bridge Ledger\n\n| Chapter | Opens with | Hands to next |\n|---|---|---|\n",
         "page-budget.md": "# Page Budget\n\n| Chapter | Target pages | Core concept |\n|---|---:|---|\n",
@@ -681,9 +695,10 @@ def _task_prompt(config: ProjectConfig, status: ProjectStatus, instruction: str 
         "- Do not introduce topic-specific structure that is absent from the product repository.",
     ]
     stage_contracts = {
-        "source_integrity": "Validate direct canonical OCR or repair only OCR outputs that failed the quality gate. Preserve every page and image anchor; do not advance while FIXME-OCR or missing images remain.",
+        "source_integrity": "Repair only the deterministic corruption markers reported for canonical/native text. For a native source with a companion PDF, recover missing notation from targeted PDF passages. Preserve anchors and image references; do not advance while unresolved question-mark runs, replacement characters, FIXME-OCR markers, or missing images remain.",
         "kb_integrity": "Rebuild or repair indexes for exactly the sources whose source plan sets include_in_kb=true. Use repaired/canonical text, never raw OCR; style routing is independent.",
-        "source_review": "Rewrite logs/human-gates/source.md as a concise evidence-based review of OCR integrity, KB provenance, source roles, missing material, and rights/attribution boundaries. Leave Status pending or revise for human approval.",
+        "source_review": "Use logs/source-audit.json as the authoritative deterministic evidence. Rewrite only logs/human-gates/source.md as a concise review of text integrity, KB provenance, source roles, missing material, and rights/attribution boundaries. Leave Status pending when no blocker is found, or revise/rejected when action is required.",
+        "outline_review": "Build or revise the complete Stage 1 route and review packet. In blueprint/stage1-blueprint.md every chapter heading must use exactly `### NN. Title`, with two-digit contiguous numbering starting at `01` (for example `### 01. From arrows`). Do not use `### Chapter 1`, `### \u7b2c 1 \u7ae0`, tables, or any other chapter-heading syntax. The `Status:` line in logs/human-gates/outline.md is immutable agent input: never add, remove, or change it. In particular, preserve an `approved` value that appears while the role is running because it is a concurrent human decision.",
         "consistency_review": "Audit the complete book for notation, terminology, cross-references, chapter continuity, duplicated labels, and structural wiring. Make focused corrections without changing the book's scope.",
         "biography_plan": "Read the bundled biography skill and create only blueprint/biography-plan.json. Plan the complete unique person set across the whole book before editing any chapter. Reconcile existing biography blocks, choose only chapter-relevant people, and cite factual sources.",
         "biography_insert": "Read the bundled biography skill and apply the already-valid whole-book plan. Insert each person exactly once using the project's configured format, add stable markers, and write a current plan-hash-bound logs/biography-ledger.json. Do not change the selected people while inserting.",
@@ -780,6 +795,43 @@ def _task_prompt(config: ProjectConfig, status: ProjectStatus, instruction: str 
         for path in compact_context:
             if path.exists():
                 parts.extend(["", f"## {path.relative_to(root).as_posix()}", "", path.read_text(encoding="utf-8")[:6000]])
+    elif status.stage == "source_review":
+        parts.extend([
+            "",
+            "## Strict source-review scope",
+            "",
+            "`logs/source-audit.json` contains the complete deterministic inventory for this review. Do not recursively enumerate the project, source trees, `.mathbook/`, PDFs, KB files, or image directories. Do not recompute hashes, run status/lint commands, or perform full-PDF extraction. Read another source passage only when the audit summary identifies a specific inconsistency that requires one targeted check. Write only `logs/human-gates/source.md`.",
+        ])
+        for relative in (
+            "blueprint/initialization-prompt.md",
+            "blueprint/source-plan.json",
+            "logs/source-audit.json",
+            "logs/human-gates/source.md",
+        ):
+            path = root / relative
+            if path.exists():
+                parts.extend(["", f"## {relative}", "", path.read_text(encoding="utf-8")[:30000]])
+    elif status.stage == "outline_review":
+        parts.extend([
+            "",
+            "## Human-gate concurrency contract",
+            "",
+            "You may update the review findings in `logs/human-gates/outline.md`, but the existing `Status:` line is immutable. Never set it to approved, and never revert an approved value to pending/revise/rejected. A status change observed during this run is a concurrent human decision and must be preserved exactly.",
+        ])
+        for path in sorted((root / "blueprint").glob("*.md")):
+            if path.exists():
+                parts.extend(["", f"## {path.relative_to(root).as_posix()}", "", path.read_text(encoding="utf-8")[:12000]])
+    elif status.stage == "source_integrity":
+        parts.extend([
+            "",
+            "## Strict source-integrity scope",
+            "",
+            "Use the sample lines to identify the exact registered source, then scan only that file for every occurrence of the reported marker types and repair them in one pass. Do not recursively enumerate source or image directories, do not run whole-project audits, and do not edit gates or outlines. When a companion PDF is available, extract only the pages/passages needed to recover the reported notation.",
+        ])
+        for relative in ("blueprint/initialization-prompt.md", "blueprint/source-plan.json"):
+            path = root / relative
+            if path.exists():
+                parts.extend(["", f"## {relative}", "", path.read_text(encoding="utf-8")[:16000]])
     elif status.stage in {"afterword", "qr_review"}:
         parts.extend([
             "",
@@ -884,7 +936,7 @@ def _role_prompt(config: ProjectConfig, status: ProjectStatus, role: str, instru
         "pedagogy-critic": "Repair the reader path, motivation, examples, formal detail, practice material, and chapter bridge wherever the project reader contract calls for them.",
         "style-editor": "Edit for the product style contract without changing mathematical content or source meaning.",
         "figure-planner": "Identify necessary A-track figures and choose source-reuse, annotated-source, or redraw for each. Prefer suitable source teaching illustrations, require provenance for reuse, and reserve editable redraws for missing or inadequate material.",
-        "source-reviewer": "Audit repaired sources, KB provenance, source roles, gaps, and rights boundaries; write the source gate for human decision.",
+        "source-reviewer": "Review the bounded deterministic source-audit summary, source roles, gaps, and rights boundaries; do not repeat inventory work or scan source/media trees.",
         "afterword-writer": "Write or revise the optional afterword from complete chapter TeX bodies in the scoped workspace. Do not enumerate or read source books, KB/OCR outputs, or image directories; preserve explicitly protected follow-up copy.",
         "cover-designer": "Design and implement an editable cover according to the project cover brief and registered template, with no fake mathematics.",
         "book-editor": "Run a focused whole-book consistency and delivery pass without expanding scope.",
@@ -906,6 +958,13 @@ def _run_role_chain(
 ) -> None:
     for role in roles:
         run_agent(config, _role_prompt(config, status, role, instruction), f"{status.stage}-{role}", agent_command)
+
+
+def _invalidate_source_gate(config: ProjectConfig, reason: str) -> None:
+    gate = config.root / "logs" / "human-gates" / "source.md"
+    if not gate.exists():
+        return
+    set_gate_status(gate, "pending", reason)
 
 
 def run_next(
@@ -964,10 +1023,12 @@ def run_next(
     if status.stage == "kb_build":
         SkillRegistry(config).action(config, "kb", "kb_build")
         build_units(config)
+        _invalidate_source_gate(config, "KB rebuilt; source review must be repeated.")
         return inspect(config)
     if status.stage == "kb_integrity":
         SkillRegistry(config).action(config, "kb", "kb_integrity")
         build_units(config)
+        _invalidate_source_gate(config, "KB rebuilt; source review must be repeated.")
         return inspect(config)
     if status.stage == "source_integrity":
         effective_command = agent_command or config.agent.command
@@ -979,7 +1040,14 @@ def run_next(
     if status.stage == "source_review":
         gate = root / "logs" / "human-gates" / "source.md"
         if not gate.exists():
-            write_gate(gate, config.title, "source")
+            write_gate(gate, config.title, "source", source_fingerprint(config))
+        else:
+            # A source gate without the current input fingerprint is stale.
+            # This keeps repaired/rebuilt sources from inheriting an old approval.
+            current_fingerprint = source_fingerprint(config)
+            if gate_status(gate, current_fingerprint) == "stale":
+                set_gate_status(gate, "pending", "Source or KB inputs changed; source review is required again.")
+        write_source_audit_summary(config)
         effective_command = agent_command or config.agent.command
         if effective_command:
             _run_role_chain(config, status, roles or config.source_review_roles, effective_command, instruction)
@@ -989,14 +1057,10 @@ def run_next(
         gate = root / "logs" / "human-gates" / "outline.md"
         if not gate.exists():
             write_gate(gate, config.title, "outline")
-        human_status = gate_status(gate)
         effective_command = agent_command or config.agent.command
         if effective_command:
             _run_role_chain(config, status, roles or config.outline_roles, effective_command, instruction)
-            # Role agents may edit the review document, but only the explicit
-            # `mathbook gate` command is allowed to make a human gate approved.
-            if human_status in {"pending", "revise", "rejected"} and gate_status(gate) == "approved":
-                set_gate_status(gate, human_status, "Role-chain output cannot approve a human gate; human decision remains required.")
+        normalize_blueprint_chapter_headings(root)
         return inspect(config)
     if status.stage in {"consistency_review", "biography_plan", "biography_insert", "biography_review", "afterword", "qr_review", "cover_authoring", "cover_review"}:
         if status.stage == "biography_review":

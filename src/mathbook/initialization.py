@@ -168,7 +168,11 @@ Write `{PLAN_PATH.as_posix()}` as valid UTF-8 JSON with this minimal shape:
 
 Only `include_in_kb` and `include_for_style` have engine semantics. Ratios, priorities,
 chapter mappings, and all other policies remain free-form project constraints. Never
-invent a ratio. Never rewrite existing KB indexes, chapters, or approved blueprints.
+invent a ratio. Honor explicit duplicate/companion roles: when the user's instruction
+says a PDF duplicates a native Markdown/TeX source and should not create a duplicate KB,
+set that PDF's `include_in_kb` to false. A PDF used only for layout, figures, page lookup,
+or verification does not need `include_for_style`. Never rewrite existing KB indexes,
+chapters, or approved blueprints.
 """
         run_agent(config, prompt, "source-plan")
     _validate_plan(config)

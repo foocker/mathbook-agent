@@ -10,9 +10,9 @@ from dataclasses import asdict, dataclass, replace
 from datetime import datetime
 from pathlib import Path
 
-from .artifacts import chapter_fingerprint, find_chapter, is_placeholder, planned_chapter_count
+from .artifacts import canonical_blueprint_chapter_count, chapter_fingerprint, find_chapter, is_placeholder, normalize_blueprint_chapter_headings, planned_chapter_count
 from .biographies import biography_fingerprint, configure_biographies
-from .checks import cover_asset
+from .checks import cover_asset, record_chapter_visual_review
 from .config import load_config, write_config
 from .engine import _task_prompt, _validate_repair, draft_chapter_once, fix_next, inspect, run_next
 from .experience import capture_experiment
@@ -22,6 +22,7 @@ from .initialization import PROMPT_PATH, configure_source_plan, is_directory_ins
 from .issues import load_issue_registry, parse_problem_inbox
 from .models import BiographyConfig, ProjectStatus
 from .runner import ensure_generated_workspace_contract, recover_stale_runs, run_agent
+from .source_audit import source_fingerprint
 from .viewer import run_figure_workflow
 
 
@@ -32,6 +33,13 @@ class StudioSession:
     chapter02_approved: bool = False
     last_action: str = ""
     updated_at: str = ""
+
+
+def _config_for_session(config, session: StudioSession, base_calibration: tuple[str, ...] | None = None):
+    calibration = list(base_calibration if base_calibration is not None else config.calibration_chapters)
+    if session.review_chapter02 and "02" in config.optional_review_chapters and "02" not in calibration:
+        calibration.append("02")
+    return replace(config, calibration_chapters=tuple(calibration))
 
 
 def _session_path(root: Path) -> Path:
@@ -204,6 +212,27 @@ def _stage_has_run(root: Path, stage: str) -> bool:
     return False
 
 
+def _source_review_needs_run(config) -> bool:
+    run_root = config.root / ".mathbook" / "runs"
+    completed: list[Path] = []
+    for run_dir in run_root.glob("*-source_review*") if run_root.exists() else []:
+        status_path = run_dir / "status.json"
+        try:
+            payload = json.loads(status_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            continue
+        if payload.get("status") == "completed":
+            completed.append(status_path)
+    if not completed:
+        return True
+
+    last_review = max(path.stat().st_mtime_ns for path in completed)
+    candidates = [config.root / "blueprint" / "source-plan.json"]
+    candidates.extend(config.root / value for value in config.source_paths)
+    candidates.extend((config.root / "sources" / "kb").glob("*.units.jsonl"))
+    return any(path.exists() and path.stat().st_mtime_ns > last_review for path in candidates)
+
+
 def advance_to_calibration(config, session: StudioSession) -> str:
     """Advance automatic intake stages until a real user decision is needed."""
     while True:
@@ -213,7 +242,12 @@ def advance_to_calibration(config, session: StudioSession) -> str:
         if status.stage == "chapter_02_review" and session.review_chapter02:
             return "chapter02_review"
         if status.stage in {"source_review", "outline_review"}:
-            if not _stage_has_run(config.root, status.stage):
+            needs_run = (
+                _source_review_needs_run(config)
+                if status.stage == "source_review"
+                else not _stage_has_run(config.root, status.stage)
+            )
+            if needs_run:
                 _log(config.root, f"studio: preparing {status.stage}")
                 run_next(config, roles=_role_for_stage(status.stage))
             if status.stage == "source_review":
@@ -258,12 +292,20 @@ def build_serial(config, session: StudioSession) -> None:
     if not session.chapter01_approved:
         _log(config.root, "Chapter 01 must be accepted before serial drafting.")
         return
-    start = 3 if session.review_chapter02 and session.chapter02_approved else 2
-    if session.review_chapter02 and not session.chapter02_approved:
-        start = 2
-    final = _planned_chapter_count(config)
+    normalize_blueprint_chapter_headings(config.root)
+    chapter02 = find_chapter(config.root, "02")
+    chapter02_exists = chapter02 is not None and not is_placeholder(chapter02)
+    if session.review_chapter02:
+        start = 3 if session.chapter02_approved else 2
+    else:
+        start = 3 if chapter02_exists else 2
+    final = config.chapter_count if config.chapter_count is not None else canonical_blueprint_chapter_count(config.root)
     if final is None:
-        _log(config.root, "Chapter count is not configured and no contiguous chapter sequence was found in the approved blueprint.")
+        _log(
+            config.root,
+            "Chapter count is not configured and the approved blueprint does not contain a contiguous canonical "
+            "sequence using `### 01. Title`, `### 02. Title`, and so on.",
+        )
         return
     if config.chapter_count is None:
         _log(config.root, f"Using the approved blueprint chapter sequence: 01--{final:02d}.")
@@ -723,30 +765,47 @@ def _approve_current_gate(config) -> bool:
     if not path.exists():
         fingerprint = biography_fingerprint(config.root) if target == "biography" else ""
         write_gate(path, config.title, target, fingerprint)
-    expected = biography_fingerprint(config.root) if target == "biography" else ""
+    expected = (
+        biography_fingerprint(config.root)
+        if target == "biography"
+        else source_fingerprint(config)
+        if target == "source"
+        else ""
+    )
+    if target == "outline":
+        normalize_blueprint_chapter_headings(config.root)
     set_gate_status(path, "approved", "Accepted in MathBook Studio.", expected)
     _log(config.root, f"{target.capitalize()} gate accepted.")
     return True
 
 
 def _auto_accept_source_gate(config) -> bool:
-    """Treat source.md as an audit record; human attention starts at outline."""
+    """Auto-accept only a clean audit; preserve explicit revision decisions."""
     if inspect(config).stage != "source_review":
         return False
     path = config.root / "logs" / "human-gates" / "source.md"
     if not path.exists():
-        write_gate(path, config.title, "source")
+        write_gate(path, config.title, "source", source_fingerprint(config))
+    fingerprint = source_fingerprint(config)
     status = gate_status(path)
-    if status == "rejected":
+    if status == "approved" and re.search(
+        r"^Artifact-Fingerprint:\s*[0-9a-f]{64}",
+        path.read_text(encoding="utf-8"),
+        flags=re.IGNORECASE | re.MULTILINE,
+    ):
+        status = gate_status(path, fingerprint)
+    if status == "approved":
+        return True
+    if status != "pending":
         return False
-    if status != "approved":
-        set_gate_status(
-            path,
-            "approved",
-            "Automatically accepted by Studio after deterministic source-integrity and KB checks passed. "
-            "This file remains the source audit record; human review begins with outline.md.",
-        )
-        _log(config.root, "Source audit accepted automatically; outline review is next.")
+    set_gate_status(
+        path,
+        "approved",
+        "Automatically accepted by Studio because deterministic source-integrity and KB checks passed "
+        "and the source reviewer reported no revision blocker. Human review begins with outline.md.",
+        fingerprint,
+    )
+    _log(config.root, "Clean source audit accepted automatically; outline review is next.")
     return True
 
 
@@ -757,6 +816,8 @@ def studio_loop(config, *, once: bool = False) -> int:
     if recovered:
         _log(config.root, f"Recovered {recovered} stale agent run record(s) as abandoned.")
     session = load_session(config.root)
+    base_calibration = config.calibration_chapters
+    config = _config_for_session(config, session, base_calibration)
     prompt_path = config.root / PROMPT_PATH
     if not prompt_path.exists() and not once:
         print("No project initialization prompt exists yet.")
@@ -784,7 +845,7 @@ def studio_loop(config, *, once: bool = False) -> int:
         status = inspect(config)
         _print_dashboard(config, session)
         print("\n[A] 自动继续")
-        if status.stage in {"outline_review", "biography_review", "cover_review"}:
+        if status.stage in {"source_review", "outline_review", "biography_review", "cover_review"}:
             print("[G] 接受当前人工复核")
         if status.stage == "chapter_01_review":
             print("[1] 接受第01章校准稿")
@@ -819,9 +880,20 @@ def studio_loop(config, *, once: bool = False) -> int:
                 _log(config.root, "There is no calibration chapter waiting for acceptance.")
                 continue
             blockers = _chapter_acceptance_blockers(config, target)
+            non_visual_blockers = [blocker for blocker in blockers if not blocker.startswith("figures:")]
+            if non_visual_blockers:
+                _log(config.root, "Chapter cannot be accepted while quality checks are blocked: " + " | ".join(non_visual_blockers))
+                continue
+            try:
+                review_path = record_chapter_visual_review(config.root, target)
+            except (FileNotFoundError, ValueError) as exc:
+                _log(config.root, f"Chapter visual review could not be recorded: {exc}")
+                continue
+            blockers = _chapter_acceptance_blockers(config, target)
             if blockers:
                 _log(config.root, "Chapter cannot be accepted while quality checks are blocked: " + " | ".join(blockers))
                 continue
+            _log(config.root, f"Chapter visual review recorded: {review_path}")
             _approve_chapter(config.root, config.title, target)
             if target == "02":
                 session.chapter02_approved = True
@@ -837,6 +909,7 @@ def studio_loop(config, *, once: bool = False) -> int:
                 build_serial(config, session)
         elif choice == "2":
             session.review_chapter02 = not session.review_chapter02
+            config = _config_for_session(config, session, base_calibration)
             session.last_action = f"review-chapter-02:{session.review_chapter02}"
             _log(config.root, f"Optional Chapter 02 review {'enabled' if session.review_chapter02 else 'disabled'}.")
         elif choice == "b":

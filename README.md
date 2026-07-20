@@ -60,6 +60,9 @@ Studio is the normal interface. It keeps running in the current terminal and
 resumes from saved project state. Generated book directories do not need Git;
 Codex is invoked with its generated-workspace trust check disabled.
 
+See [docs/studio-workflow.md](docs/studio-workflow.md) for the complete Chinese
+operation flow, menu reference, resume behavior, and blocker guide.
+
 The default route is:
 
 1. Describe the reader, book goal, source roles, style, and constraints.

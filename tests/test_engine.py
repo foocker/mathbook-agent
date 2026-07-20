@@ -12,7 +12,7 @@ from unittest.mock import patch
 from dataclasses import replace
 from pathlib import Path
 
-from mathbook.artifacts import chapter_fingerprint, find_chapter, is_placeholder
+from mathbook.artifacts import canonical_blueprint_chapter_count, chapter_fingerprint, find_chapter, is_placeholder, normalize_blueprint_chapter_headings
 from mathbook.config import load_config, write_config
 from mathbook.engine import (
     _chapter_kb_context,
@@ -40,11 +40,12 @@ from mathbook.cli import command_issues, command_lint, command_figure_review
 from mathbook.cli import _resolve_experiment_repo, _selected_roles
 from mathbook.models import AgentConfig, ExperienceConfig, PageBudgetConfig
 from mathbook.skills import SkillRegistry
-from mathbook.checks import afterword_check, book_template_check, figure_check, kb_integrity_check, page_budget_check, qr_check, repair_integrity_check, tex_lint_check
+from mathbook.checks import afterword_check, book_template_check, figure_check, kb_integrity_check, page_budget_check, qr_check, record_chapter_visual_review, repair_integrity_check, tex_lint_check
 from mathbook.issues import parse_problem_inbox
 from mathbook.studio import (
     StudioSession,
     _chapter_acceptance_blockers,
+    _config_for_session,
     _approve_current_gate,
     _auto_accept_source_gate,
     _expand_selector,
@@ -61,10 +62,11 @@ from mathbook.studio import (
     save_session,
     studio_loop,
 )
+from mathbook.source_audit import source_fingerprint
 from mathbook.ingest import add_reference_source
 from mathbook.initialization import configure_source_plan, load_source_plan, is_directory_instruction
 from mathbook.templates import registered_templates
-from mathbook.runner import _is_bulk_asset_line, ensure_generated_workspace_contract, recover_stale_runs, run_agent
+from mathbook.runner import _is_bulk_asset_line, _pump, ensure_generated_workspace_contract, recover_stale_runs, run_agent
 from mathbook.viewer import run_figure_workflow
 
 
@@ -230,14 +232,56 @@ class MathBookEngineTests(unittest.TestCase):
         status = json.loads((run / "status.json").read_text(encoding="utf-8"))
         self.assertEqual(status["status"], "abandoned")
 
-    def test_studio_auto_accepts_source_audit_before_outline(self) -> None:
+    def test_studio_auto_accepts_clean_pending_source_audit_before_outline(self) -> None:
         repo, config = self.init_project(".tex")
         run_next(config)
         run_next(config)
         source_gate = repo / "logs" / "human-gates" / "source.md"
-        set_gate_status(source_gate, "revise", "Automated audit notes are informational for Studio.")
+        set_gate_status(source_gate, "pending", "Automated audit notes are informational for Studio.")
         self.assertTrue(_auto_accept_source_gate(config))
         self.assertEqual(gate_status(source_gate), "approved")
+
+    def test_studio_preserves_source_revision_decision(self) -> None:
+        repo, config = self.init_project(".tex")
+        run_next(config)
+        run_next(config)
+        source_gate = repo / "logs" / "human-gates" / "source.md"
+        set_gate_status(source_gate, "revise", "Repair the source before drafting.")
+        self.assertFalse(_auto_accept_source_gate(config))
+        self.assertEqual(gate_status(source_gate), "revise")
+
+    def test_native_source_markers_block_before_kb(self) -> None:
+        repo, config = self.init_project(".md")
+        source = repo / config.source_path
+        source.write_text("# Native\n\nMissing symbol ?? and replacement \ufffd.\n", encoding="utf-8")
+        status = inspect(config)
+        self.assertEqual(status.stage, "source_integrity")
+        check = next(check for check in status.checks if check.name == "source_integrity")
+        self.assertIn("unresolved_question_marks", check.message)
+        self.assertIn("replacement_characters", check.message)
+
+    def test_kb_integrity_detects_native_source_edits(self) -> None:
+        repo, config = self.init_project(".md")
+        run_next(config)
+        source = repo / config.source_path
+        source.write_text("# Source\n\nChanged after indexing.\n", encoding="utf-8")
+        check = kb_integrity_check(config)
+        self.assertEqual(check.status, "block")
+        self.assertIn("stale_text", check.message)
+
+    def test_fingerprinted_source_gate_becomes_stale_when_source_changes(self) -> None:
+        repo, config = self.init_project(".md")
+        run_next(config)
+        gate = repo / "logs" / "human-gates" / "source.md"
+        write_gate(gate, config.title, "source", source_fingerprint(config))
+        set_gate_status(gate, "approved", expected_fingerprint=source_fingerprint(config))
+        self.assertEqual(inspect(config).stage, "outline_review")
+
+        source = repo / config.source_path
+        source.write_text("# Source\n\nChanged after approval.\n", encoding="utf-8")
+        self.assertEqual(inspect(config).stage, "kb_integrity")
+        run_next(config)
+        self.assertEqual(inspect(config).stage, "source_review")
 
     def test_successful_agent_stderr_is_labeled_as_activity(self) -> None:
         repo, config = self.init_project(".tex")
@@ -263,6 +307,52 @@ class MathBookEngineTests(unittest.TestCase):
         self.assertIn("intentionally not a Git repository", (repo / "AGENTS.md").read_text(encoding="utf-8"))
         run_dir = next((repo / ".mathbook" / "runs").glob("*-stderr-label"))
         self.assertIn("Do not run Git commands", (run_dir / "prompt.md").read_text(encoding="utf-8"))
+
+    def test_agent_log_stream_suppresses_repeated_diff_lines_but_keeps_full_log(self) -> None:
+        destination = self.temp_root() / "stderr.md"
+        stream = io.StringIO("diff --git a/a b/a\n+same gate line\ncheck one\ndiff --git a/a b/a\n+same gate line\ncheck two\n")
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            _pump(stream, destination, "agent-log")
+        rendered = output.getvalue()
+        self.assertEqual(rendered.count("+same gate line"), 1)
+        self.assertIn("suppressed 2 repeated streamed diff line(s)", rendered)
+        self.assertEqual(destination.read_text(encoding="utf-8").count("+same gate line"), 2)
+
+    def test_long_agent_run_prints_heartbeat(self) -> None:
+        repo, config = self.init_project(".tex")
+        helper = repo.parent / "slow_agent.py"
+        helper.write_text("import sys, time\nsys.stdin.read()\ntime.sleep(0.35)\n", encoding="utf-8")
+        configured = replace(config, agent=AgentConfig(command=f'"{sys.executable}" "{helper}"', timeout_seconds=5))
+        output = io.StringIO()
+        with patch.dict(os.environ, {"MATHBOOK_HEARTBEAT_SECONDS": "0.1"}), contextlib.redirect_stdout(output):
+            run_agent(configured, "wait", "heartbeat-test")
+        self.assertIn("still running: heartbeat-test", output.getvalue())
+
+    def test_source_integrity_run_reports_partial_progress(self) -> None:
+        repo, config = self.init_project(".md")
+        source = repo / config.source_path
+        source.write_text("# Source\n\nMissing ?? and another ??.\n", encoding="utf-8")
+        helper = repo.parent / "repair_one_marker.py"
+        helper.write_text(
+            "import os, sys\n"
+            "from pathlib import Path\n"
+            "sys.stdin.read()\n"
+            "source=Path(os.environ['MATHBOOK_REPO'])/'sources'/'native-md'/'source.md'\n"
+            "source.write_text(source.read_text(encoding='utf-8').replace('Missing ??', 'Missing symbol', 1), encoding='utf-8')\n",
+            encoding="utf-8",
+        )
+        configured = replace(config, agent=AgentConfig(command=f'"{sys.executable}" "{helper}"', timeout_seconds=5))
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            run_agent(configured, "repair", "source_integrity")
+        rendered = output.getvalue()
+        self.assertIn("source repair progress: unresolved-markers=2->1", rendered)
+        self.assertIn("sources/native-md/source.md", rendered)
+        run = next((repo / ".mathbook" / "runs").glob("*-source_integrity"))
+        status = json.loads((run / "status.json").read_text(encoding="utf-8"))
+        self.assertEqual(status["source_markers_initial"], 2)
+        self.assertEqual(status["source_markers_current"], 1)
 
     def test_bulk_ocr_image_paths_are_recognized_for_terminal_suppression(self) -> None:
         self.assertTrue(_is_bulk_asset_line("E:\\book\\sources\\repaired\\source\\imgs\\figure.jpg\n"))
@@ -331,6 +421,50 @@ class MathBookEngineTests(unittest.TestCase):
             build_serial(config, session)
         self.assertEqual([call.args[1] for call in draft.call_args_list], [f"{number:02d}" for number in range(2, 13)])
 
+    def test_serial_build_skips_existing_chapter02_when_optional_review_is_off(self) -> None:
+        repo, config = self.init_project(".tex")
+        (repo / "blueprint" / "stage1-blueprint.md").write_text(
+            "\n".join(f"### {number:02d}. Chapter {number}" for number in range(1, 5)) + "\n",
+            encoding="utf-8",
+        )
+        chapter02 = repo / "chapters" / "02-draft.tex"
+        chapter02.parent.mkdir(parents=True, exist_ok=True)
+        chapter02.write_text("\\chapter{Two}\n" + ("Text. " * 100), encoding="utf-8")
+        session = StudioSession(chapter01_approved=True, review_chapter02=False)
+        with patch("mathbook.studio.draft_chapter_once") as draft:
+            build_serial(config, session)
+        self.assertEqual([call.args[1] for call in draft.call_args_list], ["03", "04"])
+
+    def test_planned_chapter_count_accepts_chinese_chapter_headings(self) -> None:
+        repo, config = self.init_project(".tex")
+        blueprint = repo / "blueprint" / "stage1-blueprint.md"
+        blueprint.write_text(
+            "# Blueprint\n\n" + "\n".join(f"### \u7b2c {number} \u7ae0 Chapter {number}" for number in range(1, 10)) + "\n",
+            encoding="utf-8",
+        )
+        self.assertEqual(_planned_chapter_count(config), 9)
+        self.assertEqual(normalize_blueprint_chapter_headings(repo), 9)
+        self.assertEqual(canonical_blueprint_chapter_count(repo), 9)
+        self.assertIn("### 01. Chapter 1", blueprint.read_text(encoding="utf-8"))
+
+    def test_planned_chapter_count_accepts_titled_budget_rows(self) -> None:
+        repo, config = self.init_project(".tex")
+        (repo / "blueprint" / "stage1-blueprint.md").unlink(missing_ok=True)
+        budget = repo / "blueprint" / "page-budget.md"
+        budget.write_text(
+            "| Chapter | Pages |\n|---|---:|\n"
+            + "\n".join(f"| {number:02d} Chapter title | 12 |" for number in range(1, 10))
+            + "\n",
+            encoding="utf-8",
+        )
+        self.assertEqual(_planned_chapter_count(config), 9)
+
+    def test_canonical_blueprint_rejects_gaps_and_duplicate_numbers(self) -> None:
+        repo, _ = self.init_project(".tex")
+        blueprint = repo / "blueprint" / "stage1-blueprint.md"
+        blueprint.write_text("### 01. One\n### 03. Three\n### 03. Duplicate\n", encoding="utf-8")
+        self.assertIsNone(canonical_blueprint_chapter_count(repo))
+
     def test_chapter_acceptance_ignores_only_its_pending_gate(self) -> None:
         repo, config = self.init_project(".tex")
         (repo / "book.pdf").write_bytes(b"pdf")
@@ -363,6 +497,36 @@ class MathBookEngineTests(unittest.TestCase):
         os.utime(pdf, (chapter.stat().st_mtime + 10, chapter.stat().st_mtime + 10))
         blockers = _chapter_acceptance_blockers(config, "01")
         self.assertFalse(any(item.startswith("compiled_pdf:") for item in blockers))
+
+    def test_chapter_visual_acceptance_records_external_and_inline_figures(self) -> None:
+        repo, _ = self.init_project(".tex")
+        chapter = repo / "chapters" / "01-draft.tex"
+        figure = repo / "figures" / "diagram.tex"
+        figure.parent.mkdir(parents=True, exist_ok=True)
+        figure.write_text("\\begin{tikzpicture}\\end{tikzpicture}\n", encoding="utf-8")
+        chapter.write_text(
+            "\\chapter{One}\n"
+            "\\input{figures/diagram.tex}\n"
+            "\\begin{tikzpicture}\\end{tikzpicture}\n",
+            encoding="utf-8",
+        )
+        (repo / "book.pdf").write_bytes(b"reviewed book")
+
+        blocked = figure_check(repo, "01")
+        self.assertEqual(blocked.status, "block")
+        self.assertIn("individually_reviewed=0/1", blocked.message)
+        self.assertIn("inline_reviewed=0/1", blocked.message)
+
+        record_chapter_visual_review(repo, "01")
+        passed = figure_check(repo, "01")
+        self.assertEqual(passed.status, "pass")
+        self.assertIn("individually_reviewed=1/1", passed.message)
+        self.assertIn("inline_reviewed=1/1", passed.message)
+
+        chapter.write_text(chapter.read_text(encoding="utf-8") + "% changed\n", encoding="utf-8")
+        stale = figure_check(repo, "01")
+        self.assertEqual(stale.status, "block")
+        self.assertIn("inline_reviewed=0/1", stale.message)
 
     def test_outline_revision_records_instruction_and_reruns_planner(self) -> None:
         repo, config = self.init_project(".tex")
@@ -1012,23 +1176,21 @@ class MathBookEngineTests(unittest.TestCase):
         runs = list((repo / ".mathbook" / "runs").glob("*-outline_review-*"))
         self.assertEqual(len(runs), 4)
 
-    def test_outline_roles_cannot_approve_human_gate(self) -> None:
+    def test_outline_prompt_makes_gate_status_immutable(self) -> None:
         repo, config = self.init_project(".tex")
         run_next(config)
         self.approve(repo / "logs" / "human-gates" / "source.md", config.title, "source")
-        helper = repo.parent / "outline_approving_agent.py"
-        helper.write_text(
-            "import os, sys\n"
-            "from pathlib import Path\n"
-            "sys.stdin.read()\n"
-            "gate=Path(os.environ['MATHBOOK_REPO'])/'logs'/'human-gates'/'outline.md'\n"
-            "gate.write_text(gate.read_text(encoding='utf-8').replace('Status: pending','Status: approved'), encoding='utf-8')\n",
-            encoding="utf-8",
-        )
+        helper = repo.parent / "outline_agent.py"
+        helper.write_text("import sys\nsys.stdin.read()\n", encoding="utf-8")
         configured = replace(config, agent=AgentConfig(command=f'"{sys.executable}" "{helper}"', timeout_seconds=30))
         status = run_next(configured)
         self.assertEqual(status.stage, "outline_review")
         self.assertIn("Status: pending", (repo / "logs" / "human-gates" / "outline.md").read_text(encoding="utf-8"))
+        run = next((repo / ".mathbook" / "runs").glob("*-outline_review-outline-planner"))
+        prompt = (run / "prompt.md").read_text(encoding="utf-8")
+        self.assertIn("existing `Status:` line is immutable", prompt)
+        self.assertIn("concurrent human decision", prompt)
+        self.assertIn("every chapter heading must use exactly `### NN. Title`", prompt)
 
     def test_configured_ocr_command_produces_standard_outputs(self) -> None:
         base = self.temp_root()
@@ -1327,6 +1489,8 @@ class MathBookEngineTests(unittest.TestCase):
         runs = list((repo / ".mathbook" / "runs").glob("*-source_review-source-reviewer"))
         self.assertEqual(len(runs), 1)
         self.assertIn("Role: source-reviewer", (runs[0] / "prompt.md").read_text(encoding="utf-8"))
+        self.assertIn("logs/source-audit.json", (runs[0] / "prompt.md").read_text(encoding="utf-8"))
+        self.assertTrue((repo / "logs" / "source-audit.json").exists())
 
     def test_optional_delivery_modules_gate_completion(self) -> None:
         repo, config = self.init_project(".tex")
@@ -1821,6 +1985,74 @@ class MathBookEngineTests(unittest.TestCase):
         self.assertFalse(any((repo / "sources" / "ocr-raw").glob("**/*.md")))
         self.assertEqual(repair_integrity_check(config).status, "pass")
 
+    def test_verification_only_pdf_with_different_name_skips_ocr(self) -> None:
+        base = self.temp_root()
+        source_dir = base / "source-material"
+        source_dir.mkdir()
+        (source_dir / "notes.md").write_text("# Native\n\nAuthored source text.\n", encoding="utf-8")
+        (source_dir / "reference-edition.pdf").write_bytes(b"pdf")
+        repo = base / "book"
+        args = Args()
+        args.source = source_dir
+        args.additional_source = []
+        args.repo = repo
+        args.title = "Verification Companion"
+        args.chapter_count = None
+        args.adopt = False
+        args.agent_command = ""
+        args.agent_timeout = 30
+        args.ocr_command = ""
+
+        command_init(args)
+        config = load_config(repo)
+        configure_source_plan(config, "Use the Markdown for content and the differently named PDF only for verification.")
+        plan_path = repo / "blueprint" / "source-plan.json"
+        plan = json.loads(plan_path.read_text(encoding="utf-8"))
+        pdf_id = next(
+            source_id
+            for source_id, value in plan["sources"].items()
+            if str(value["path"]).lower().endswith(".pdf")
+        )
+        plan["sources"][pdf_id].update({
+            "include_in_kb": False,
+            "include_for_style": False,
+            "uses": ["content-verification", "page-and-figure-reference"],
+        })
+        plan_path.write_text(json.dumps(plan, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+
+        self.assertEqual(inspect(config).stage, "kb_build")
+        self.assertEqual(run_next(config).stage, "source_review")
+        self.assertFalse(any((repo / "sources" / "ocr-raw").glob("**/*.md")))
+        self.assertIn("OCR skipped", repair_integrity_check(config).message)
+
+    def test_style_only_pdf_still_requires_ocr(self) -> None:
+        base = self.temp_root()
+        source = base / "style-reference.pdf"
+        source.write_bytes(b"pdf")
+        repo = base / "book"
+        args = Args()
+        args.source = source
+        args.additional_source = []
+        args.repo = repo
+        args.title = "PDF Style Reference"
+        args.chapter_count = None
+        args.adopt = False
+        args.agent_command = ""
+        args.agent_timeout = 30
+        args.ocr_command = ""
+
+        command_init(args)
+        config = load_config(repo)
+        configure_source_plan(config, "Use this PDF only as a prose style reference.")
+        plan_path = repo / "blueprint" / "source-plan.json"
+        plan = json.loads(plan_path.read_text(encoding="utf-8"))
+        source_id = config.source_ids[0]
+        plan["sources"][source_id]["include_in_kb"] = False
+        plan["sources"][source_id]["include_for_style"] = True
+        plan_path.write_text(json.dumps(plan, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+
+        self.assertEqual(inspect(config).stage, "ocr_extract")
+
     def test_high_quality_ocr_is_promoted_without_repair(self) -> None:
         base = self.temp_root()
         source = base / "clean.pdf"
@@ -1863,6 +2095,14 @@ class MathBookEngineTests(unittest.TestCase):
         self.assertEqual(loaded.last_action, "test")
         self.assertEqual(studio_loop(config, once=True), 1)
         self.assertTrue((repo / ".mathbook" / "studio.log").exists())
+
+    def test_optional_chapter02_review_enters_stage_inspection(self) -> None:
+        repo, config = self.init_project(".tex")
+        session = StudioSession(review_chapter02=True)
+        effective = _config_for_session(config, session, config.calibration_chapters)
+        self.assertEqual(effective.calibration_chapters, ("01", "02"))
+        disabled = _config_for_session(config, StudioSession(review_chapter02=False), config.calibration_chapters)
+        self.assertEqual(disabled.calibration_chapters, ("01",))
 
     def test_generic_package_contains_no_product_case_policy(self) -> None:
         package = Path(__file__).parents[1] / "src" / "mathbook"

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import re
 import unicodedata
 from pathlib import Path
@@ -37,11 +38,28 @@ def native_companion(config: ProjectConfig, pdf: Path) -> tuple[Path, str] | Non
     return sorted(candidates, key=lambda item: (item[0].suffix.lower() != ".tex", item[0].as_posix()))[0]
 
 
+def source_requires_text_processing(config: ProjectConfig, source_id: str) -> bool:
+    """Return whether a source needs canonical text for KB or style use."""
+    plan = config.root / "blueprint" / "source-plan.json"
+    try:
+        payload = json.loads(plan.read_text(encoding="utf-8"))
+        policy = payload.get("sources", {}).get(source_id, {})
+    except (OSError, AttributeError, json.JSONDecodeError):
+        return True
+    if not isinstance(policy, dict):
+        return True
+    return policy.get("include_in_kb", True) is not False or policy.get("include_for_style", False) is True
+
+
 def pdf_sources_requiring_ocr(config: ProjectConfig) -> list[tuple[Path, str]]:
     return [
         (path, source_id)
         for path, source_id in source_entries(config)
-        if path.suffix.lower() == ".pdf" and native_companion(config, path) is None
+        if (
+            path.suffix.lower() == ".pdf"
+            and native_companion(config, path) is None
+            and source_requires_text_processing(config, source_id)
+        )
     ]
 
 

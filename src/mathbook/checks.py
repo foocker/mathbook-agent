@@ -5,6 +5,7 @@ import hashlib
 import re
 import shutil
 import subprocess
+from datetime import datetime
 from pathlib import Path
 
 from .artifacts import chapter_figure_paths, find_chapter, planned_chapter_count
@@ -12,7 +13,7 @@ from .models import Check, ProjectConfig
 from .templates import get_template
 from .initialization import source_policy
 from .repair_rules import lint_rule_failures
-from .source_routing import is_companion_pdf, native_companion
+from .source_routing import is_companion_pdf, native_companion, source_requires_text_processing
 from .ocr_quality import PAGE_RE as OCR_PAGE_RE
 
 
@@ -22,6 +23,7 @@ REF_RE = re.compile(r"\\(?:ref|eqref|autoref)\{([^{}]+)\}")
 INCLUDE_RE = re.compile(r"\\(?:include|input)\s*\{\s*([^{}]+)\s*\}")
 GRAPHIC_RE = re.compile(r"\\includegraphics(?:\[[^]]*\])?\{([^{}]+)\}")
 ALLOWED_KB_STAGES = {"repaired", "repaired_ocr", "canonical", "native_tex", "native_md"}
+NATIVE_TEXT_SUFFIXES = {".md", ".markdown", ".tex"}
 
 
 def book_template_check(root: Path, template_id: str = "elegantbook") -> Check:
@@ -62,15 +64,68 @@ def _source_artifact(root: Path, folder: str, source_id: str, suffix: str) -> Pa
     return next((path for path in sorted(base.rglob(f"{source_id}{suffix}")) if path.is_file()), None)
 
 
+def text_integrity_findings(path: Path) -> dict[str, dict[str, object]]:
+    """Return high-confidence corruption markers without interpreting prose."""
+    try:
+        lines = path.read_text(encoding="utf-8").splitlines()
+    except (OSError, UnicodeError):
+        return {"invalid_utf8": {"count": 1, "lines": []}}
+    patterns = {
+        "unresolved_question_marks": re.compile(r"\?{2,}"),
+        "replacement_characters": re.compile("\ufffd"),
+        "ocr_fixme_markers": re.compile(r"FIXME-OCR", re.IGNORECASE),
+    }
+    findings: dict[str, dict[str, object]] = {}
+    for name, pattern in patterns.items():
+        count = 0
+        affected: list[int] = []
+        for number, line in enumerate(lines, 1):
+            matches = pattern.findall(line)
+            if not matches:
+                continue
+            count += (
+                sum(max(1, len(match) // 2) for match in matches)
+                if name == "unresolved_question_marks"
+                else len(matches)
+            )
+            if len(affected) < 8:
+                affected.append(number)
+        if count:
+            findings[name] = {"count": count, "lines": affected}
+    return findings
+
+
+def _format_text_findings(source_id: str, findings: dict[str, dict[str, object]]) -> str:
+    details = []
+    for name, value in findings.items():
+        line_numbers = ",".join(str(number) for number in value.get("lines", []))
+        suffix = f" (sample lines {line_numbers})" if line_numbers else ""
+        details.append(f"{name}={value.get('count', 0)}{suffix}")
+    return f"{source_id}: " + ", ".join(details)
+
+
 def repair_integrity_check(config: ProjectConfig) -> Check:
     failures: list[str] = []
     summaries: list[str] = []
     for source, source_id in _source_entries(config):
+        if source.suffix.lower() in NATIVE_TEXT_SUFFIXES:
+            if not source_requires_text_processing(config, source_id):
+                summaries.append(f"{source_id}=unused native source (integrity skipped)")
+                continue
+            findings = text_integrity_findings(source)
+            if findings:
+                failures.append(_format_text_findings(source_id, findings))
+            else:
+                summaries.append(f"{source_id}=clean native source")
+            continue
         if source.suffix.lower() != ".pdf":
             continue
         companion = native_companion(config, source)
         if companion:
             summaries.append(f"{source_id}=native companion {companion[1]}")
+            continue
+        if not source_requires_text_processing(config, source_id):
+            summaries.append(f"{source_id}=verification-only PDF (OCR skipped)")
             continue
         canonical = next(
             (path for path in (config.root / "sources" / "canonical").rglob(f"{source_id}.md") if path.is_file()),
@@ -125,6 +180,9 @@ def repair_integrity_check(config: ProjectConfig) -> Check:
 def kb_integrity_check(config: ProjectConfig) -> Check:
     failures: list[str] = []
     summaries: list[str] = []
+    from .kb import canonical_sources
+
+    canonical_by_id = {source_id: source for source, _, _, source_id in canonical_sources(config)}
     for source, source_id in _source_entries(config):
         if is_companion_pdf(config, source):
             continue
@@ -138,6 +196,13 @@ def kb_integrity_check(config: ProjectConfig) -> Check:
         invalid = 0
         wrong_source = 0
         wrong_stage = 0
+        bad_anchors = 0
+        stale_text = 0
+        canonical = canonical_by_id.get(source_id)
+        try:
+            canonical_lines = canonical.read_text(encoding="utf-8").splitlines() if canonical else []
+        except (OSError, UnicodeError):
+            canonical_lines = []
         for line in path.read_text(encoding="utf-8").splitlines():
             if not line.strip():
                 continue
@@ -153,9 +218,24 @@ def kb_integrity_check(config: ProjectConfig) -> Check:
                 wrong_stage += 1
             if not unit.get("id") or not unit.get("anchors"):
                 invalid += 1
-        if not units or invalid or wrong_source or wrong_stage:
+                continue
+            anchors = unit.get("anchors", {})
+            try:
+                start = int(anchors.get("line_start"))
+                end = int(anchors.get("line_end"))
+            except (TypeError, ValueError):
+                bad_anchors += 1
+                continue
+            if not canonical_lines or start < 1 or end < start or end > len(canonical_lines):
+                bad_anchors += 1
+                continue
+            expected = "\n".join(canonical_lines[start - 1 : end]).strip()
+            if str(unit.get("text", "")).strip() != expected:
+                stale_text += 1
+        if not units or invalid or wrong_source or wrong_stage or bad_anchors or stale_text:
             failures.append(
-                f"{source_id}: units={units}, invalid={invalid}, wrong_source={wrong_source}, wrong_stage={wrong_stage}"
+                f"{source_id}: units={units}, invalid={invalid}, wrong_source={wrong_source}, "
+                f"wrong_stage={wrong_stage}, bad_anchors={bad_anchors}, stale_text={stale_text}"
             )
         else:
             summaries.append(f"{source_id}={units} units")
@@ -257,19 +337,36 @@ def figure_check(root: Path, chapter: str = "") -> Check:
     chapter_files = [path for path in chapter_files if path and not path.stem.startswith("99")]
     review_path = root / "logs" / "figure-reviews.json"
     reviews = {}
+    chapter_reviews = {}
     if review_path.exists():
         try:
-            reviews = json.loads(review_path.read_text(encoding="utf-8")).get("reviews", {})
+            payload = json.loads(review_path.read_text(encoding="utf-8"))
+            reviews = payload.get("reviews", {})
+            chapter_reviews = payload.get("chapter_reviews", {})
         except json.JSONDecodeError:
             reviews = {}
+            chapter_reviews = {}
     total = 0
     available = 0
     passed = 0
     inline = 0
+    inline_reviewed = 0
+    review_required = 0
     missing = 0
     for chapter_file in chapter_files:
         text = chapter_file.read_text(encoding="utf-8")
-        inline += text.count(r"\begin{tikzpicture}")
+        chapter_inline = text.count(r"\begin{tikzpicture}")
+        inline += chapter_inline
+        chapter_number = chapter_file.stem[:2]
+        chapter_review = chapter_reviews.get(chapter_number, {})
+        chapter_digest = hashlib.sha256(chapter_file.read_bytes()).hexdigest()
+        if (
+            chapter_inline
+            and chapter_review.get("status") in {"passed", "waived"}
+            and chapter_review.get("chapter_sha256") == chapter_digest
+            and chapter_review.get("inline_count") == chapter_inline
+        ):
+            inline_reviewed += chapter_inline
         for source in chapter_figure_paths(root, chapter_file):
             total += 1
             key = source.relative_to(root).as_posix()
@@ -278,13 +375,61 @@ def figure_check(root: Path, chapter: str = "") -> Check:
                 missing += 1
                 continue
             available += 1
-            digest = __import__("hashlib").sha256(source.read_bytes()).hexdigest()
-            if review.get("status") in {"passed", "waived"} and review.get("sha256") == digest:
-                passed += 1
-    message = f"assets={available}/{total}, individually_reviewed={passed}, inline={inline}"
-    if inline or missing:
+            digest = hashlib.sha256(source.read_bytes()).hexdigest()
+            if source.suffix.lower() == ".tex":
+                review_required += 1
+                if review.get("status") in {"passed", "waived"} and review.get("sha256") == digest:
+                    passed += 1
+    message = (
+        f"assets={available}/{total}, individually_reviewed={passed}/{review_required}, "
+        f"inline_reviewed={inline_reviewed}/{inline}"
+    )
+    if passed < review_required or inline_reviewed < inline or missing:
         return Check("figures", "block", message + f", missing={missing}")
     return Check("figures", "pass", message)
+
+
+def record_chapter_visual_review(root: Path, chapter: str, notes: str = "Accepted with chapter review in MathBook Studio.") -> Path:
+    chapter_file = find_chapter(root, chapter)
+    pdf = root / "book.pdf"
+    if chapter_file is None or not chapter_file.exists():
+        raise FileNotFoundError(f"Chapter {chapter} is missing")
+    if not pdf.exists():
+        raise FileNotFoundError("book.pdf is missing")
+
+    path = root / "logs" / "figure-reviews.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
+    except json.JSONDecodeError as exc:
+        raise ValueError("invalid logs/figure-reviews.json") from exc
+    reviews = payload.setdefault("reviews", {})
+    preview_sha256 = hashlib.sha256(pdf.read_bytes()).hexdigest()
+    for asset in chapter_figure_paths(root, chapter_file):
+        if not asset.exists() or asset.suffix.lower() != ".tex":
+            continue
+        key = asset.relative_to(root).as_posix()
+        reviews[key] = {
+            "status": "passed",
+            "sha256": hashlib.sha256(asset.read_bytes()).hexdigest(),
+            "preview": "book.pdf",
+            "preview_sha256": preview_sha256,
+            "notes": notes,
+            "reviewed_at": datetime.now().isoformat(timespec="seconds"),
+        }
+
+    text = chapter_file.read_text(encoding="utf-8")
+    payload.setdefault("chapter_reviews", {})[chapter] = {
+        "status": "passed",
+        "chapter_sha256": hashlib.sha256(chapter_file.read_bytes()).hexdigest(),
+        "inline_count": text.count(r"\begin{tikzpicture}"),
+        "preview": "book.pdf",
+        "preview_sha256": preview_sha256,
+        "notes": notes,
+        "reviewed_at": datetime.now().isoformat(timespec="seconds"),
+    }
+    path.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    return path
 
 
 def consistency_check(config: ProjectConfig, chapter: str = "") -> Check:
