@@ -7,7 +7,10 @@ name = "mathbook-agent"
 version = "0.2.0"
 description = "A reusable, human-gated agent workflow for mathematical books"
 requires-python = ">=3.11"
-dependencies = ["requests>=2.31"]
+dependencies = [
+    "python-dotenv>=1.0",
+    "requests>=2.31",
+]
 
 [project.scripts]
 mathbook = "mathbook.cli:main"

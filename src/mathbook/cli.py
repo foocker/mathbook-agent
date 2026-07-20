@@ -12,6 +12,8 @@ from datetime import date
 from dataclasses import replace
 from pathlib import Path
 
+from dotenv import load_dotenv
+
 from .config import DEFAULT_SKILLS, load_config, write_config
 from .engine import draft_chapter_once, fix_next, inspect, run_next
 from .experience import capture_experiment, ingest_experiment_summary, load_experience_store, render_experience_store
@@ -25,6 +27,19 @@ from .skills import SkillRegistry
 from .templates import ensure_book_template, get_template, registered_templates
 from .studio import command_studio
 from .source_assets import copy_source_sidecars
+
+
+def load_local_environment() -> Path | None:
+    """Load a local, ignored .env without overriding an existing environment."""
+    candidates = [
+        Path.cwd() / ".env",
+        Path(__file__).resolve().parents[2] / ".env",
+    ]
+    for path in candidates:
+        if path.exists():
+            load_dotenv(path, override=False)
+            return path
+    return None
 
 
 def _workspace_root() -> Path:
@@ -837,6 +852,7 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None) -> int:
+    load_local_environment()
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8")
     if hasattr(sys.stderr, "reconfigure"):

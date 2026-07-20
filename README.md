@@ -33,6 +33,10 @@ uv sync
 uv run mathbook skills --standalone
 ```
 
+For local OCR credentials, copy `.env.example` to `.env` and fill in
+`PADDLEOCR_TOKEN`. The ignored `.env` is loaded automatically; existing
+environment variables take precedence.
+
 ## Start A Book
 
 ```powershell

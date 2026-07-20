@@ -28,7 +28,7 @@ from mathbook.experience import capture_experiment, load_experience_store
 from mathbook.gates import gate_status, set_gate_status, write_gate
 from mathbook.models import Check, ProjectConfig, ProjectStatus
 from mathbook.models import SkillConfig
-from mathbook.cli import command_init
+from mathbook.cli import command_init, load_local_environment
 from mathbook.cli import command_gate
 from mathbook.cli import command_run
 from mathbook.cli import command_finalize
@@ -172,6 +172,19 @@ class MathBookEngineTests(unittest.TestCase):
     def test_init_never_creates_git_metadata_in_the_experiment(self) -> None:
         repo, _ = self.init_project(".tex")
         self.assertFalse((repo / ".git").exists())
+
+    def test_local_env_is_loaded_without_overriding_existing_environment(self) -> None:
+        env_root = self.temp_root()
+        (env_root / ".env").write_text("MATHBOOK_TEST_LOCAL_ENV=from-dotenv\n", encoding="utf-8")
+        os.environ.pop("MATHBOOK_TEST_LOCAL_ENV", None)
+        with patch("mathbook.cli.Path.cwd", return_value=env_root):
+            self.assertEqual(load_local_environment(), env_root / ".env")
+        self.assertEqual(os.environ.get("MATHBOOK_TEST_LOCAL_ENV"), "from-dotenv")
+        os.environ["MATHBOOK_TEST_LOCAL_ENV"] = "existing"
+        with patch("mathbook.cli.Path.cwd", return_value=env_root):
+            load_local_environment()
+        self.assertEqual(os.environ.get("MATHBOOK_TEST_LOCAL_ENV"), "existing")
+        os.environ.pop("MATHBOOK_TEST_LOCAL_ENV", None)
 
     def test_directory_initialization_input_is_rejected(self) -> None:
         repo, config = self.init_project(".tex")

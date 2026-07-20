@@ -80,15 +80,18 @@ missing; it does not replace a failed TeX build with a fake PDF.
 
 ## OCR and agent credentials
 
-For the bundled PaddleOCR adapter, expose the token only in the process that
-runs the intake:
+For the bundled PaddleOCR adapter, copy `.env.example` to `.env` in the
+`mathbook-agent` checkout and fill in the token:
 
 ```powershell
-$env:PADDLEOCR_TOKEN = "..."
+Copy-Item .env.example .env
+notepad .env
 uv run mathbook run --repo <book> --until-blocked
 ```
 
-Keep credentials out of `book.toml`, source files, and issue logs.
+MathBook loads this ignored `.env` automatically. Existing environment
+variables take precedence. Keep credentials out of `book.toml`, source files,
+and issue logs.
 
 ## Single-terminal workflow
 
