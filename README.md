@@ -79,8 +79,9 @@ Common Studio actions:
 |---|---|
 | `A` | Continue the current workflow |
 | `G` | Approve the current outline, biography, or cover review |
-| `1` | Approve the current calibration chapter |
-| `B` | Generate later chapters |
+| `1` | Approve the current calibration chapter and continue automatically |
+| `2` | After Chapter 01, stop once more to review Chapter 02 |
+| `B` | Resume unfinished later-chapter generation |
 | `R` | Repair issues from `problems.md` |
 | `E` | Expand selected chapters |
 | `V` | Process and review figures |

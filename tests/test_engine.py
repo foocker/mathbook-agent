@@ -49,6 +49,7 @@ from mathbook.studio import (
     _approve_current_gate,
     _auto_accept_source_gate,
     _expand_selector,
+    _print_menu,
     _planned_chapter_count,
     _stage_has_run,
     build_serial,
@@ -434,6 +435,46 @@ class MathBookEngineTests(unittest.TestCase):
         with patch("mathbook.studio.draft_chapter_once") as draft:
             build_serial(config, session)
         self.assertEqual([call.args[1] for call in draft.call_args_list], ["03", "04"])
+
+    def test_chapter01_menu_presents_two_complete_routes_without_extra_batch_step(self) -> None:
+        status = ProjectStatus("chapter_01_review", "review", (), current_chapter="01")
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            _print_menu(status, StudioSession())
+        rendered = output.getvalue()
+        self.assertIn("[1] 第01章满意：接受并自动写完后续章节", rendered)
+        self.assertIn("[2] 第01章满意：接受并先审第02章", rendered)
+        self.assertNotIn("[A]", rendered)
+        self.assertNotIn("[B]", rendered)
+        self.assertNotIn("[P]", rendered)
+
+    def test_chapter02_menu_has_one_accept_and_continue_action(self) -> None:
+        status = ProjectStatus("chapter_02_review", "review", (), current_chapter="02")
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            _print_menu(status, StudioSession(chapter01_approved=True, review_chapter02=True))
+        rendered = output.getvalue()
+        self.assertIn("[1] 第02章满意：接受并自动写完后续章节", rendered)
+        self.assertNotIn("[2]", rendered)
+        self.assertNotIn("[B]", rendered)
+        self.assertNotIn("[P]", rendered)
+
+    def test_human_gate_menu_does_not_offer_no_op_auto_continue(self) -> None:
+        status = ProjectStatus("outline_review", "review", ())
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            _print_menu(status, StudioSession())
+        rendered = output.getvalue()
+        self.assertIn("[G] 接受当前人工复核", rendered)
+        self.assertIn("[R] 修订大纲", rendered)
+        self.assertNotIn("[A]", rendered)
+
+    def test_serial_ready_menu_keeps_batch_action_only_for_resume(self) -> None:
+        status = ProjectStatus("serial_ready", "draft", ())
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            _print_menu(status, StudioSession(chapter01_approved=True))
+        self.assertIn("[B] 继续生成尚未完成的章节", output.getvalue())
 
     def test_planned_chapter_count_accepts_chinese_chapter_headings(self) -> None:
         repo, config = self.init_project(".tex")

@@ -701,9 +701,9 @@ def _print_dashboard(config, session: StudioSession) -> None:
     print("\n============================================================")
     print(" MathBook Studio")
     print("============================================================")
-    print(f"Stage: {status.stage} | Chapter 01: {'accepted' if session.chapter01_approved else 'pending'}")
-    chapter02_state = "not required" if not session.review_chapter02 else "accepted" if session.chapter02_approved else "pending"
-    print(f"Chapter 02 review: {'on' if session.review_chapter02 else 'off'} | Chapter 02: {chapter02_state}")
+    print(f"Stage: {status.stage} | 第01章: {'已接受' if session.chapter01_approved else '待复核'}")
+    chapter02_state = "不单独复核" if not session.review_chapter02 else "已接受" if session.chapter02_approved else "待复核"
+    print(f"第02章人工复核: {chapter02_state}")
     if blockers:
         print("Blockers:")
         for check in blockers[:5]:
@@ -722,6 +722,39 @@ def _print_dashboard(config, session: StudioSession) -> None:
         ):
             if (config.root / relative).exists():
                 print(f"  - {relative}")
+
+
+def _print_menu(status: ProjectStatus, session: StudioSession) -> None:
+    """Show only actions that make progress from the current decision point."""
+    if status.stage == "chapter_01_review":
+        print("\n[V] 查看第01章编译PDF   [R] 修订第01章")
+        print("[1] 第01章满意：接受并自动写完后续章节")
+        print("[2] 第01章满意：接受并先审第02章")
+        print("[Q] 保存并退出")
+        return
+    elif status.stage == "chapter_02_review":
+        print("\n[V] 查看第02章编译PDF   [R] 修订第02章")
+        print("[1] 第02章满意：接受并自动写完后续章节")
+        print("[Q] 保存并退出")
+        return
+    else:
+        gate_stage = status.stage in {"source_review", "outline_review", "biography_review", "cover_review"}
+        if gate_stage:
+            print()
+            print("[G] 接受当前人工复核")
+        else:
+            print("\n[A] 自动继续到下一个需要确认的位置")
+        if status.stage == "outline_review":
+            repair_label = "[R] 修订大纲"
+        else:
+            repair_label = "[R] 全局修复/problems.md"
+        serial_label = ""
+        if status.stage == "serial_ready" and session.chapter01_approved:
+            serial_label = "   [B] 继续生成尚未完成的章节"
+        print(f"{repair_label}   [E] 扩展章节{serial_label}")
+        print("[V] 查看编译PDF")
+    print("[P] 人物小传   [N] 新增参考资料   [I] 初始化/调整来源计划")
+    print("[C] 封面流程   [W] 末章/二维码   [X] 沉淀实验经验   [S] 刷新   [Q] 退出")
 
 
 def _approve_current_gate(config) -> bool:
@@ -844,24 +877,12 @@ def studio_loop(config, *, once: bool = False) -> int:
     while True:
         status = inspect(config)
         _print_dashboard(config, session)
-        print("\n[A] 自动继续")
-        if status.stage in {"source_review", "outline_review", "biography_review", "cover_review"}:
-            print("[G] 接受当前人工复核")
-        if status.stage == "chapter_01_review":
-            print("[1] 接受第01章校准稿")
-        elif status.stage == "chapter_02_review":
-            print("[1] 接受第02章校准稿")
-        print("[2] 切换第02章人工审阅")
-        if status.stage == "outline_review":
-            repair_label = "[R] 修订大纲"
-        elif re.fullmatch(r"chapter_\d+_review", status.stage):
-            repair_label = f"[R] 修订第{status.current_chapter}章"
-        else:
-            repair_label = "[R] 全局修复/problems.md"
-        print(f"[B] 批量生成后续章节   {repair_label}   [E] 扩展章节")
-        print("[V] 查看编译PDF   [P] 人物小传   [N] 新增参考资料   [I] 初始化/调整来源计划")
-        print("[C] 封面流程   [W] 末章/二维码   [X] 沉淀实验经验   [S] 刷新   [Q] 退出")
+        _print_menu(status, session)
         choice = input("选择: ").strip().lower()
+        chapter01_route = None
+        if status.stage == "chapter_01_review" and choice in {"1", "2"}:
+            chapter01_route = choice == "2"
+            choice = "1"
         if choice in {"q", "quit", "exit"}:
             session.last_action = "quit"
             save_session(config.root, session)
@@ -879,6 +900,10 @@ def studio_loop(config, *, once: bool = False) -> int:
             if target not in {"01", "02"}:
                 _log(config.root, "There is no calibration chapter waiting for acceptance.")
                 continue
+            if target == "01":
+                session.review_chapter02 = bool(chapter01_route)
+                session.chapter02_approved = False
+                config = _config_for_session(config, session, base_calibration)
             blockers = _chapter_acceptance_blockers(config, target)
             non_visual_blockers = [blocker for blocker in blockers if not blocker.startswith("figures:")]
             if non_visual_blockers:
@@ -904,14 +929,14 @@ def studio_loop(config, *, once: bool = False) -> int:
             else:
                 session.chapter01_approved = True
                 session.last_action = "approve:01"
-                _log(config.root, "Chapter 01 accepted; automatic serial drafting is available.")
+                if session.review_chapter02:
+                    _log(config.root, "Chapter 01 accepted; drafting Chapter 02 for one optional review.")
+                else:
+                    _log(config.root, "Chapter 01 accepted; drafting all remaining chapters automatically.")
                 save_session(config.root, session)
                 build_serial(config, session)
         elif choice == "2":
-            session.review_chapter02 = not session.review_chapter02
-            config = _config_for_session(config, session, base_calibration)
-            session.last_action = f"review-chapter-02:{session.review_chapter02}"
-            _log(config.root, f"Optional Chapter 02 review {'enabled' if session.review_chapter02 else 'disabled'}.")
+            _log(config.root, "第02章复核请在第01章页面直接选择 [2]，不需要预先切换开关。")
         elif choice == "b":
             build_serial(config, session)
         elif choice == "r":
