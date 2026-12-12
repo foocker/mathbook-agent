@@ -765,10 +765,25 @@ def _task_prompt(config: ProjectConfig, status: ProjectStatus, instruction: str 
         if figure_requests and _figure_request_mode(figure_requests[0]) == "redraw":
             capability = "math_figures"
     if capability:
-        action = SkillRegistry(config).action(config, capability, status.stage)
-        parts.extend(["", "## Capability adapter", "", action.instructions])
-        if action.resource:
-            parts.append(f"Read and follow: {action.resource.as_posix()}")
+        registry = SkillRegistry(config)
+        availability = registry.availability(config, capability)
+        if availability.available:
+            action = registry.action(config, capability, status.stage)
+            adapter_instructions = action.instructions
+            adapter_resource = action.resource
+        else:
+            # Keep a useful task prompt available when a local runtime
+            # is absent. The status and deterministic checks still expose the
+            # blocker, and the prompt must not imply that the tool can run.
+            adapter_instructions = (
+                f"{capability} adapter is unavailable: {availability.message}. "
+                "Do not claim to have executed, rendered, or validated this capability. "
+                "Prepare only work that can be completed safely without the missing runtime."
+            )
+            adapter_resource = availability.resource
+        parts.extend(["", "## Capability adapter", "", adapter_instructions])
+        if adapter_resource:
+            parts.append(f"Read and follow: {adapter_resource.as_posix()}")
     if status.stage in {"figure_authoring", "figure_review"}:
         _, requests = _figure_request_stage(config)
         if requests:

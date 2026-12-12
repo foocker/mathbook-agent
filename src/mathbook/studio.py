@@ -6,6 +6,7 @@ import json
 import hashlib
 import re
 import shutil
+import sys
 from dataclasses import asdict, dataclass, replace
 from datetime import datetime
 from pathlib import Path
@@ -822,6 +823,11 @@ def _auto_accept_source_gate(config) -> bool:
 
 
 def studio_loop(config, *, once: bool = False) -> int:
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        encoding = (getattr(stream, "encoding", "") or "").lower().replace("-", "")
+        if reconfigure is not None and encoding != "utf8":
+            reconfigure(encoding="utf-8", errors="backslashreplace")
     ensure_generated_workspace_contract(config.root)
     stale_window = max(3600, config.agent.timeout_seconds + 300)
     recovered = recover_stale_runs(config.root, stale_window)

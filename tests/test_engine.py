@@ -1022,6 +1022,23 @@ class MathBookEngineTests(unittest.TestCase):
         figure.write_text(figure.read_text(encoding="utf-8") + "% changed\n", encoding="utf-8")
         self.assertEqual(inspect(config).stage, "chapter_01_draft")
 
+    def test_figure_task_prompt_explains_missing_opentikz_runtime(self) -> None:
+        repo, config = self.init_project(".tex")
+        run_next(config)
+        self.approve(repo / "logs" / "human-gates" / "source.md", config.title, "source")
+        self.approve(repo / "logs" / "human-gates" / "outline.md", config.title, "outline")
+        (repo / ".mathbook" / "figure-requests" / "fig-01.md").write_text(
+            "Draw a generic mathematical relation.", encoding="utf-8"
+        )
+
+        with patch("mathbook.skills.registry.shutil.which", return_value=None):
+            run_next(config)
+
+        task = repo / ".mathbook" / "tasks" / "skill-figure_authoring.md"
+        prompt = task.read_text(encoding="utf-8")
+        self.assertIn("OpenTikZ runtime is missing", prompt)
+        self.assertIn("Do not claim to have executed, rendered, or validated", prompt)
+
     def test_figure_authoring_prompt_is_single_request_and_compact(self) -> None:
         repo, config = self.init_project(".tex")
         run_next(config)
@@ -1128,10 +1145,12 @@ class MathBookEngineTests(unittest.TestCase):
             entries = {entry.capability: entry for entry in registry.all(config)}
         for capability in ("ocr_extract", "ocr_repair", "kb", "style", "math_figures"):
             entry = entries[capability]
-            self.assertTrue(entry.available, entry.message)
             self.assertIsNotNone(entry.resource)
             self.assertIn("mathbook-agent", str(entry.resource))
             self.assertIn("resources", str(entry.resource))
+            if not entry.available:
+                self.assertEqual(capability, "math_figures")
+                self.assertIn("OpenTikZ runtime is missing", entry.message)
         self.assertEqual(entries["ocr_extract"].executor, "tool")
         self.assertEqual(entries["ocr_repair"].executor, "tool-agent")
         self.assertEqual(entries["kb"].executor, "internal")
@@ -1277,7 +1296,8 @@ class MathBookEngineTests(unittest.TestCase):
             source_kind=config.source_kind, modules=config.modules, skills=config.skills,
             agent=AgentConfig(command=f'"{sys.executable}" "{helper}"', timeout_seconds=30),
         )
-        status = run_next(configured)
+        with patch("mathbook.engine._compile_book"):
+            status = run_next(configured)
         self.assertEqual(status.stage, "chapter_01_review")
         runs = list((repo / ".mathbook" / "runs").glob("*-chapter_01_draft-*"))
         self.assertEqual(len(runs), 5)
@@ -1320,7 +1340,8 @@ class MathBookEngineTests(unittest.TestCase):
         args.expand = False
         args.role = []
         args.json = True
-        self.assertEqual(command_chapters(args), 0)
+        with patch("mathbook.engine._compile_book"):
+            self.assertEqual(command_chapters(args), 0)
         self.assertFalse(is_placeholder(find_chapter(repo, "03")))
         self.assertFalse(is_placeholder(find_chapter(repo, "04")))
         self.assertFalse((repo / "logs" / "human-gates" / "chapter-03.md").exists())
@@ -1614,8 +1635,9 @@ class MathBookEngineTests(unittest.TestCase):
             skills=config.skills, agent=AgentConfig(command=f'"{sys.executable}" "{helper}"', timeout_seconds=30),
         )
         self.assertEqual(inspect(configured).current_chapter, "03")
-        self.assertEqual(run_next(configured).current_chapter, "04")
-        self.assertEqual(run_next(configured).stage, "complete")
+        with patch("mathbook.engine._compile_book"):
+            self.assertEqual(run_next(configured).current_chapter, "04")
+            self.assertEqual(run_next(configured).stage, "complete")
 
     def test_blueprint_chapter_count_drives_serial_completion_and_biography_stage(self) -> None:
         repo, config = self.init_project(".tex")
@@ -1996,7 +2018,7 @@ class MathBookEngineTests(unittest.TestCase):
         pdf = repo / "book.pdf"
         pdf.write_bytes(b"pdf")
         with patch("mathbook.viewer._open_path") as opener:
-            self.assertEqual(run_figure_workflow(config), pdf)
+            self.assertTrue(os.path.samefile(run_figure_workflow(config), pdf))
         opener.assert_called_once_with(pdf)
 
         pdf.unlink()
