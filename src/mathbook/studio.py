@@ -10,7 +10,7 @@ from dataclasses import asdict, dataclass, replace
 from datetime import datetime
 from pathlib import Path
 
-from .artifacts import canonical_blueprint_chapter_count, chapter_fingerprint, find_chapter, is_placeholder, normalize_blueprint_chapter_headings, planned_chapter_count
+from .artifacts import canonical_blueprint_chapter_count, chapter_fingerprint, find_chapter, is_placeholder, normalize_blueprint_chapter_headings, outline_fingerprint, planned_chapter_count
 from .biographies import biography_fingerprint, configure_biographies
 from .checks import cover_asset, record_chapter_visual_review
 from .config import load_config, write_config
@@ -184,14 +184,12 @@ def _planned_chapter_count(config) -> int | None:
     return planned_chapter_count(config.root, config.chapter_count)
 
 
-def _role_for_stage(stage: str) -> tuple[str, ...] | None:
-    # Studio uses one focused call per phase. The full role chain remains
-    # available through the low-level `run --full` interface.
+def _role_for_stage(stage: str, config) -> tuple[str, ...] | None:
     return {
-        "source_review": ("source-reviewer",),
-        "outline_review": ("outline-planner",),
+        "source_review": config.source_review_roles,
+        "outline_review": config.outline_roles,
         "style_calibration": ("style-editor",),
-        "chapter_01_draft": ("writer",),
+        "chapter_01_draft": config.chapter_roles,
     }.get(stage)
 
 
@@ -249,7 +247,7 @@ def advance_to_calibration(config, session: StudioSession) -> str:
             )
             if needs_run:
                 _log(config.root, f"studio: preparing {status.stage}")
-                run_next(config, roles=_role_for_stage(status.stage))
+                run_next(config, roles=_role_for_stage(status.stage, config))
             if status.stage == "source_review":
                 if _auto_accept_source_gate(config):
                     continue
@@ -258,7 +256,7 @@ def advance_to_calibration(config, session: StudioSession) -> str:
         if status.stage in {"style_calibration", "chapter_01_draft"}:
             _log(config.root, f"studio: advancing {status.stage}")
             before = (status.stage, status.current_chapter, status.source)
-            refreshed = run_next(config, roles=_role_for_stage(status.stage))
+            refreshed = run_next(config, roles=_role_for_stage(status.stage, config))
             after = (refreshed.stage, refreshed.current_chapter, refreshed.source)
             if after == before:
                 return status.stage
@@ -312,7 +310,7 @@ def build_serial(config, session: StudioSession) -> None:
     for number in range(start, final + 1):
         chapter = f"{number:02d}"
         _log(config.root, f"studio: drafting Chapter {chapter}")
-        draft_chapter_once(config, chapter, roles=("writer",))
+        draft_chapter_once(config, chapter)
         if number == 2 and session.review_chapter02:
             gate = config.root / "logs" / "human-gates" / "chapter-02.md"
             if not gate.exists():
@@ -671,29 +669,8 @@ def run_afterword_workflow(config, qr_instruction: str = ""):
 
 
 def _read_biography_settings() -> BiographyConfig:
-    target_text = input("人物总数（留空由规划器按全书需要确定）: ").strip()
-    target = int(target_text) if target_text else 0
-    range_text = input("单篇长度范围（如 180-320）[180-320]: ").strip() or "180-320"
-    match = re.fullmatch(r"\s*(\d+)\s*[-:]\s*(\d+)\s*", range_text)
-    if not match or int(match.group(1)) < 1 or int(match.group(2)) < int(match.group(1)):
-        raise ValueError("长度范围必须类似 180-320，且上限不小于下限")
-    unit = input("长度单位 [characters]: ").strip() or "characters"
-    environment = input("本项目的 LaTeX 人物环境名（留空则由规划器依据项目确定）: ").strip()
-    title_template = input("标题模板（留空则由本项目规划确定）: ").strip()
-    placement = input("放置规则（自由描述，可留空）: ").strip()
-    review = input("插入后需要人工复核？[Y/n]: ").strip().lower() not in {"n", "no", "0"}
-    return BiographyConfig(
-        target_count=target,
-        min_length=int(match.group(1)),
-        max_length=int(match.group(2)),
-        length_unit=unit,
-        environment=environment,
-        title_template=title_template,
-        placement_rules=placement,
-        require_sources=True,
-        human_review=review,
-    )
-
+    """Use project-neutral defaults and let the model choose who merits a biography."""
+    return BiographyConfig()
 
 def _print_dashboard(config, session: StudioSession) -> None:
     status = inspect(config)
@@ -718,6 +695,7 @@ def _print_dashboard(config, session: StudioSession) -> None:
             "blueprint/shared-contract.md",
             "blueprint/bridge-ledger.md",
             "blueprint/figure-plan.md",
+            "blueprint/reader-experience-plan.md",
             "logs/human-gates/outline.md",
         ):
             if (config.root / relative).exists():
@@ -753,7 +731,7 @@ def _print_menu(status: ProjectStatus, session: StudioSession) -> None:
             serial_label = "   [B] 继续生成尚未完成的章节"
         print(f"{repair_label}   [E] 扩展章节{serial_label}")
         print("[V] 查看编译PDF")
-    print("[P] 人物小传   [N] 新增参考资料   [I] 初始化/调整来源计划")
+    print("[P] 人物小传模型规划   [N] 新增参考资料   [I] 初始化/调整来源计划")
     print("[C] 封面流程   [W] 末章/二维码   [X] 沉淀实验经验   [S] 刷新   [Q] 退出")
 
 
@@ -795,18 +773,19 @@ def _approve_current_gate(config) -> bool:
         return False
     target = {"source_review": "source", "outline_review": "outline", "biography_review": "biography"}[stage]
     path = config.root / "logs" / "human-gates" / f"{target}.md"
-    if not path.exists():
-        fingerprint = biography_fingerprint(config.root) if target == "biography" else ""
-        write_gate(path, config.title, target, fingerprint)
+    if target == "outline":
+        normalize_blueprint_chapter_headings(config.root)
     expected = (
         biography_fingerprint(config.root)
         if target == "biography"
         else source_fingerprint(config)
         if target == "source"
+        else outline_fingerprint(config.root)
+        if target == "outline"
         else ""
     )
-    if target == "outline":
-        normalize_blueprint_chapter_headings(config.root)
+    if not path.exists():
+        write_gate(path, config.title, target, expected)
     set_gate_status(path, "approved", "Accepted in MathBook Studio.", expected)
     _log(config.root, f"{target.capitalize()} gate accepted.")
     return True

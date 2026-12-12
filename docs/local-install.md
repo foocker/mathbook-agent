@@ -29,7 +29,7 @@ directory when using its bundled resources.
 
 - Python 3.11 or newer
 - `uv`
-- Codex CLI, installed and authenticated
+- A command-line model agent that accepts its task prompt from standard input
 - TeX Live with `xelatex`, `latexmk`, and `dvisvgm`
 - Poppler with `pdfinfo` and `pdftoppm`
 - Windows PowerShell
@@ -40,19 +40,34 @@ not need to be Git repositories.
 Verify that required commands are on `PATH`:
 
 ```powershell
-Get-Command uv, codex, xelatex, latexmk, pdfinfo, pdftoppm, dvisvgm
+Get-Command uv, xelatex, latexmk, pdfinfo, pdftoppm, dvisvgm
 uv --version
-codex --version
 ```
 
-Codex must already be authenticated before Studio starts agent work. Keep the
-project's agent command in `book.toml`, for example:
+MathBook is independent of the model vendor. The configured command must read
+the task prompt from standard input and work in the supplied project directory.
+MathBook sets `MATHBOOK_REPO`, `MATHBOOK_RUN_DIR`, `MATHBOOK_PROMPT`, and
+`MATHBOOK_STAGE` for each run. The command must honor the host CLI's usual
+authentication and workspace permissions.
+
+Set a default command in the process environment or in the ignored `.env` file:
+
+```powershell
+$env:MATHBOOK_AGENT_COMMAND = 'your-agent-cli --write-files -'
+```
+
+Codex remains a convenient default when installed. A project can also set a
+provider-specific command in `book.toml`:
 
 ```toml
 [agent]
-command = "codex.cmd exec --skip-git-repo-check --sandbox workspace-write -"
+command = "your-agent-cli --write-files -"
 timeout_seconds = 1800
 ```
+
+Authenticate the selected model CLI before Studio starts agent work. Keep the
+command and credentials separate. Never put access tokens in `book.toml` or
+prompts.
 
 ## Project environment
 
@@ -113,10 +128,11 @@ Native Markdown and TeX sources may keep referenced assets in sibling
 copy those sidecars with their relative paths intact; conflicting files with
 the same destination name are rejected instead of overwritten.
 
-Studio `[P]` configures the optional biography plugin and runs its complete
-plan/insert/review workflow in the current terminal. Biography settings and
-artifacts belong to the active book; installing MathBook does not impose a
-particular TeX environment or biography format.
+Studio `[P]` runs the biography capability in the current terminal. The model
+selects a chapter-relevant set of people and a suitable placement from the
+reader contract, then the workflow validates sources, lengths, uniqueness, and
+the configured format. Biography artifacts belong to the active book; installing
+MathBook does not impose a particular TeX environment or biography format.
 
 For CI or a health check, advance automatic work to the next decision without opening a menu:
 

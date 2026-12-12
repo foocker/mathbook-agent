@@ -11,7 +11,7 @@ from dataclasses import replace
 from datetime import datetime
 from pathlib import Path
 
-from .artifacts import chapter_fingerprint, find_chapter, is_placeholder, normalize_blueprint_chapter_headings, planned_chapter_count
+from .artifacts import chapter_fingerprint, find_chapter, is_placeholder, normalize_blueprint_chapter_headings, outline_fingerprint, planned_chapter_count
 from .biographies import biography_fingerprint, biography_prompt_settings, biography_stage
 from .checks import book_template_check, cover_asset, kb_integrity_check, repair_integrity_check, style_contract_check, tex_lint_check
 from .config import load_config
@@ -316,7 +316,7 @@ def inspect(config: ProjectConfig) -> ProjectStatus:
         return ProjectStatus("style_calibration", "extract and calibrate the style constitution", tuple(checks), source=config.source_path)
 
     outline_gate = root / "logs" / "human-gates" / "outline.md"
-    outline_status = gate_status(outline_gate)
+    outline_status = gate_status(outline_gate, outline_fingerprint(root))
     checks.append(Check("outline_gate", "pass" if outline_status == "approved" else "block", outline_status))
     if outline_status != "approved":
         return ProjectStatus("outline_review", "prepare/review outline", tuple(checks), source=config.source_path)
@@ -388,6 +388,13 @@ def _write_blueprint_scaffold(root: Path) -> None:
         "shared-contract.md": "# Shared Contract\n\n- Terminology:\n- Notation:\n- Analogy boundaries:\n",
         "bridge-ledger.md": "# Bridge Ledger\n\n| Chapter | Opens with | Hands to next |\n|---|---|---|\n",
         "page-budget.md": "# Page Budget\n\n| Chapter | Target pages | Core concept |\n|---|---:|---|\n",
+        "reader-experience-plan.md": (
+            "# Reader Experience Plan\n\n"
+            "Choose expressive and pedagogical devices where they serve the reader and the chapter. "
+            "There is no quota and no requirement to use every device. The model owns these editorial decisions.\n\n"
+            "| Chapter | Device and placement | Reader purpose | Source or validation need |\n"
+            "|---|---|---|---|\n"
+        ),
     }
     for name, text in values.items():
         path = root / "blueprint" / name
@@ -656,7 +663,7 @@ def _chapter_blueprint_context(root: Path, chapter: str) -> list[Path | tuple[st
     section = _chapter_blueprint_section(root, chapter)
     if section:
         context.append(("blueprint/stage1-blueprint.md (current chapter only)", section))
-    for name in ("page-budget.md", "bridge-ledger.md", "figure-plan.md"):
+    for name in ("page-budget.md", "bridge-ledger.md", "figure-plan.md", "reader-experience-plan.md"):
         path = root / "blueprint" / name
         if not path.exists():
             continue
@@ -668,6 +675,9 @@ def _chapter_blueprint_context(root: Path, chapter: str) -> list[Path | tuple[st
     shared = root / "blueprint" / "shared-contract.md"
     if shared.exists():
         context.append(shared)
+    style = root / "blueprint" / "style-reference.md"
+    if style.exists():
+        context.append(style)
     return context
 
 
@@ -685,7 +695,8 @@ def _task_prompt(config: ProjectConfig, status: ProjectStatus, instruction: str 
         f"- Keep the root TeX product on the registered {config.template} template; do not replace its class or preamble wiring.",
         "- Do not invent unsupported mathematical or historical claims.",
         "- Update claims/NN.json for factual and mathematical claims.",
-        "- For each A-track figure, choose source-reuse, annotated-source, or redraw. Prefer a suitable licensed/provided source illustration; redraw only when it is missing, illegible, or pedagogically insufficient.",
+        "- For each A-track figure, choose source-reuse, annotated-source, or redraw. For artistic or atmospheric imagery, search the provided sources and available web/image-search tools first. Prefer visually strong, high-resolution artworks or archival images from reliable institutions with public-domain or clearly reusable rights. Generate or redraw only when search finds no suitable, usable image, or when precise mathematical structure is needed.",
+        "- For every externally sourced image, record the creator, title, date when available, institution or collection, direct source URL, license or public-domain evidence, access date, and the exact local asset used. Do not reproduce an image whose reuse rights are unclear. Captions should connect the artwork to the chapter without overstating its meaning.",
         "- Keep every figure asset hash-reviewed and record source provenance. TikZ fragments additionally require standalone compilation.",
         "- Preserve serial continuity and the product's own blueprint.",
         "- Follow source roles and constraints from the project initialization prompt; do not invent a universal source policy.",
@@ -710,6 +721,26 @@ def _task_prompt(config: ProjectConfig, status: ProjectStatus, instruction: str 
     }
     if status.stage in stage_contracts:
         parts.extend(["", "Stage contract:", stage_contracts[status.stage]])
+    if status.stage == "outline_review":
+        parts.extend([
+            "",
+            "## Reader experience decisions",
+            "",
+            "Complete `blueprint/reader-experience-plan.md` for every planned chapter. This is an editorial decision record, not a menu for the human to configure. For each chapter, freely choose useful devices such as an opening quotation, a sourced human story, an artistic illustration, a precise mathematical figure, a compact knowledge card, or a puzzle/activity. Record the intended reader purpose, placement, and any sourcing or answer-validation need. Write `none` with a short reason when an added device would distract or add no value. Do not impose quotas or repeat one device mechanically across chapters.",
+            "",
+            "Use the plan to give each chapter a purposeful reader experience while preserving the book's argument, source boundaries, and evolving narrative arc.",
+        ])
+    if status.stage == "outline_review" or status.stage.endswith("_draft") or status.stage == "serial_ready" or status.stage in {"consistency_review", "afterword"}:
+        parts.extend([
+            "",
+            "## Editorial craft and voice",
+            "",
+            "Treat expressive devices as model-owned editorial choices. Use a quotation, literary or mathematical vignette, sourced biographical passage, artistic illustration, knowledge card, puzzle, or interactive activity only when it meaningfully advances the reader contract and chapter purpose. There is no quota and no requirement to include every device.",
+            "When selecting an artistic illustration, search the provided source assets and available image-search tools first. Favor artwork and archival material with strong artistic quality, direct thematic relevance, sufficient reproduction resolution, reliable institutional provenance, and clear reuse rights. Record full attribution and rights evidence. Use generated imagery only when no suitable, reusable search result exists.",
+            "Keep every quotation exact and verifiable, with reliable attribution and a source. If its wording or attribution cannot be verified, paraphrase with a citation or omit it. Keep factual and historical details traceable.",
+            "Give every illustration or activity a clear reader purpose. Separate artistic imagery from precise mathematical diagrams. Make puzzles and games solvable, state their rules, and provide an answer or explanation in an appropriate location. Keep knowledge cards concise and connected to the chapter argument.",
+            "Preserve a distinctive authorial voice. Apply the project style constitution and representative samples where present, while varying chapter openings and expressive devices to fit the actual content.",
+        ])
     if status.stage.startswith("biography_"):
         parts.extend(["", "## Project biography settings", "", biography_prompt_settings(config)])
     actionable_checks = [check for check in status.checks if check.status in {"block", "warn"}]
@@ -934,8 +965,8 @@ def _role_prompt(config: ProjectConfig, status: ProjectStatus, role: str, instru
         ),
         "claim-reviewer": "Audit every mathematical/factual claim against local KB units; repair traceability without polishing style.",
         "pedagogy-critic": "Repair the reader path, motivation, examples, formal detail, practice material, and chapter bridge wherever the project reader contract calls for them.",
-        "style-editor": "Edit for the product style contract without changing mathematical content or source meaning.",
-        "figure-planner": "Identify necessary A-track figures and choose source-reuse, annotated-source, or redraw for each. Prefer suitable source teaching illustrations, require provenance for reuse, and reserve editable redraws for missing or inadequate material.",
+        "style-editor": "Apply the project style constitution and its representative samples. Audit applicable rules point by point, correct specific mismatches without flattening the author's voice, and preserve mathematical content and source meaning.",
+        "figure-planner": "Identify useful A-track figures and choose source-reuse, annotated-source, or redraw for each. For artistic imagery, search provided assets and available web/image-search tools first. Favor high-quality, thematically relevant artworks from reliable institutions with clearly reusable rights, and record creator, title, date, collection, direct URL, license evidence, access date, and exact local asset. Do not use uncertain-rights images. Reserve generation for cases where no suitable reusable result exists, and use editable redraws for precise mathematical structure.",
         "source-reviewer": "Review the bounded deterministic source-audit summary, source roles, gaps, and rights boundaries; do not repeat inventory work or scan source/media trees.",
         "afterword-writer": "Write or revise the optional afterword from complete chapter TeX bodies in the scoped workspace. Do not enumerate or read source books, KB/OCR outputs, or image directories; preserve explicitly protected follow-up copy.",
         "cover-designer": "Design and implement an editable cover according to the project cover brief and registered template, with no fake mathematics.",
@@ -944,6 +975,16 @@ def _role_prompt(config: ProjectConfig, status: ProjectStatus, role: str, instru
     }
     role_instruction = contracts.get(role, f"Execute the {role} responsibility for this stage.")
     combined = f"Role: {role}\nRole contract: {role_instruction}"
+    if role == "figure-planner":
+        artwork_search = SkillRegistry(config).action(config, "artwork_search", "figure planning")
+        combined += (
+            "\n\nArtwork search adapter:\n"
+            f"{artwork_search.instructions}\n"
+            f"Read and follow: {artwork_search.resource.as_posix() if artwork_search.resource else '(unavailable)'}\n"
+            "Search with `& $env:MATHBOOK_PYTHON -m mathbook.artwork_search --query \"<focused topic and visual subject>\" --limit 12 --min-width 1400 --save-results .mathbook/artwork-search/<descriptive-name>.json --json`. Compare titles, creators, dates, descriptions, dimensions, collection credits, and license status before choosing a result. "
+            "Download only a selected high-resolution result marked reusable with `& $env:MATHBOOK_PYTHON -m mathbook.artwork_search --results-file .mathbook/artwork-search/<descriptive-name>.json --download-result <one-based result number> --output images/artwork/<descriptive-name>.jpg --json`. This uses the exact saved result set and writes a sidecar attribution record. "
+            "Save the search query, selected record, rights evidence, and exact local asset with the figure provenance. If search is unavailable or yields no suitable work, state that clearly before proposing an original image."
+        )
     if instruction:
         combined += f"\n\nAdditional human instruction:\n{instruction}"
     return _task_prompt(config, status, combined)
@@ -1003,7 +1044,7 @@ def run_next(
         if not effective_command:
             _write_skill_task(config, status, instruction)
             return inspect(config)
-        _run_gpt_ocr_repair(config, effective_command)
+        _run_agent_ocr_repair(config, effective_command)
         return inspect(config)
     if status.stage == "afterword":
         effective_command = agent_command or config.agent.command
@@ -1055,8 +1096,11 @@ def run_next(
     if status.stage == "outline_review":
         _write_blueprint_scaffold(root)
         gate = root / "logs" / "human-gates" / "outline.md"
+        current_fingerprint = outline_fingerprint(root)
         if not gate.exists():
-            write_gate(gate, config.title, "outline")
+            write_gate(gate, config.title, "outline", current_fingerprint)
+        elif gate_status(gate, current_fingerprint) == "stale":
+            set_gate_status(gate, "pending", "Reviewed outline artifacts changed; review the current version again.")
         effective_command = agent_command or config.agent.command
         if effective_command:
             _run_role_chain(config, status, roles or config.outline_roles, effective_command, instruction)
@@ -1237,7 +1281,7 @@ def _write_skill_task(config: ProjectConfig, status: ProjectStatus, instruction:
     return path
 
 
-def _run_gpt_ocr_repair(config: ProjectConfig, agent_command: str) -> None:
+def _run_agent_ocr_repair(config: ProjectConfig, agent_command: str) -> None:
     registry = SkillRegistry(config)
     action = registry.action(config, "ocr_repair", "ocr_repair")
     if action.resource is None:

@@ -138,6 +138,21 @@ def chapter_fingerprint(root: Path, chapter: str) -> str:
     return fingerprint(root, paths)
 
 
+def outline_fingerprint(root: Path) -> str:
+    """Fingerprint the artifacts shown to a reviewer before outline approval."""
+    paths = [
+        root / "blueprint" / "initialization-prompt.md",
+        root / "blueprint" / "source-plan.json",
+        root / "blueprint" / "stage1-blueprint.md",
+        root / "blueprint" / "shared-contract.md",
+        root / "blueprint" / "page-budget.md",
+        root / "blueprint" / "bridge-ledger.md",
+        root / "blueprint" / "figure-plan.md",
+        root / "blueprint" / "reader-experience-plan.md",
+    ]
+    return fingerprint(root, paths)
+
+
 def is_placeholder(path: Path | None) -> bool:
     if path is None or not path.exists():
         return True

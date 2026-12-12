@@ -13,9 +13,10 @@ CONFIG_NAME = "book.toml"
 DEFAULT_SKILLS: dict[str, SkillConfig] = {
     "ocr_extract": SkillConfig(adapter="bundled", tool="tools/ppocrvl1.6_api.py", required=True),
     "kb": SkillConfig(adapter="bundled", skill="kb-retriever", required=True),
+    "artwork_search": SkillConfig(adapter="bundled", tool="tools/artwork_search.py"),
     "style": SkillConfig(adapter="bundled", skill="style-extractor"),
     "math_figures": SkillConfig(adapter="bundled", skill="opentikz"),
-    "decorative_images": SkillConfig(adapter="bundled", skill="gpt-image-2", enabled=False),
+    "decorative_images": SkillConfig(adapter="bundled", skill="gpt-image-2", enabled=True),
     "ocr_repair": SkillConfig(adapter="bundled", tool="tools/ocr_repair_agent.py", required=True),
     "biographies": SkillConfig(adapter="bundled", skill="math-biographies"),
 }
@@ -23,6 +24,12 @@ DEFAULT_SKILLS: dict[str, SkillConfig] = {
 
 def _quote(value: str) -> str:
     return json.dumps(value, ensure_ascii=False)
+
+
+def _require_bool(value: object, path: str) -> bool:
+    if not isinstance(value, bool):
+        raise ValueError(f"{path} must be a TOML boolean")
+    return value
 
 
 def write_config(config: ProjectConfig) -> Path:
@@ -146,8 +153,8 @@ def _from_toml(root: Path, payload: dict) -> ProjectConfig:
             adapter=str(value.get("adapter", default.adapter)),
             skill=str(value.get("skill", default.skill)),
             tool=str(value.get("tool", default.tool)),
-            enabled=bool(value.get("enabled", default.enabled)),
-            required=bool(value.get("required", default.required)),
+            enabled=_require_bool(value.get("enabled", default.enabled), f"skills.{capability}.enabled"),
+            required=_require_bool(value.get("required", default.required), f"skills.{capability}.required"),
             command=str(value.get("command", default.command)),
         )
     runtime = payload.get("skill_runtime", {})
@@ -175,8 +182,8 @@ def _from_toml(root: Path, payload: dict) -> ProjectConfig:
         environment=str(raw_biographies.get("environment", "")),
         title_template=str(raw_biographies.get("title_template", "")),
         placement_rules=str(raw_biographies.get("placement_rules", "")),
-        require_sources=bool(raw_biographies.get("require_sources", True)),
-        human_review=bool(raw_biographies.get("human_review", True)),
+        require_sources=_require_bool(raw_biographies.get("require_sources", True), "biographies.require_sources"),
+        human_review=_require_bool(raw_biographies.get("human_review", True), "biographies.human_review"),
     )
     return ProjectConfig(
         root=root,
@@ -197,7 +204,7 @@ def _from_toml(root: Path, payload: dict) -> ProjectConfig:
         cover_roles=tuple(str(value) for value in workflow.get("cover_roles", ["cover-designer", "style-editor"])),
         consistency_roles=tuple(str(value) for value in workflow.get("consistency_roles", ["book-editor", "style-editor"])),
         biography_roles=tuple(str(value) for value in workflow.get("biography_roles", ["historian", "claim-reviewer"])),
-        modules={str(key): bool(value) for key, value in modules.items()},
+        modules={str(key): _require_bool(value, f"modules.{key}") for key, value in modules.items()},
         skills=skills,
         skill_workspace_root=str(runtime.get("workspace_root", "")),
         page_budget=page_budget,

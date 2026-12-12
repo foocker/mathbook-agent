@@ -19,6 +19,7 @@ EXECUTORS = {
     "ocr_extract": "tool",
     "ocr_repair": "tool-agent",
     "kb": "internal",
+    "artwork_search": "tool",
     "style": "agent",
     "math_figures": "agent",
     "decorative_images": "agent",
@@ -153,41 +154,44 @@ class CapabilityAdapter:
 
         mode = ""
         if self.capability == "decorative_images":
-            node = shutil.which("node")
-            check_mode = resolved.path.parent / "scripts" / "check-mode.js"
-            if not node or not check_mode.exists():
-                return Availability(
-                    self.capability,
-                    True,
-                    False,
-                    "gpt-image-2 mode check requires node and scripts/check-mode.js",
-                    **base,
-                )
-            try:
-                completed = subprocess.run(
-                    [node, str(check_mode), "--json"],
-                    cwd=resolved.path.parent,
-                    text=True,
-                    encoding="utf-8",
-                    errors="replace",
-                    capture_output=True,
-                    timeout=5,
-                    check=True,
-                )
-                mode = str(json.loads(completed.stdout).get("mode", "unknown"))
-            except (OSError, subprocess.SubprocessError, json.JSONDecodeError) as exc:
-                return Availability(
-                    self.capability, True, False, f"gpt-image-2 mode check failed: {exc}", **base
-                )
             host_mode = os.environ.get("MATHBOOK_HOST_IMAGEGEN", "").lower() in {"1", "true", "yes", "on"}
-            if mode != "A" and not host_mode:
-                return Availability(
-                    self.capability,
-                    True,
-                    False,
-                    f"gpt-image-2 is {mode}; enable Mode A or set MATHBOOK_HOST_IMAGEGEN=1",
-                    **base,
-                )
+            if host_mode:
+                mode = "host-native"
+            else:
+                node = shutil.which("node")
+                check_mode = resolved.path.parent / "scripts" / "check-mode.js"
+                if not node or not check_mode.exists():
+                    return Availability(
+                        self.capability,
+                        True,
+                        False,
+                        "no host image generator is declared and the bundled image runtime requires node",
+                        **base,
+                    )
+                try:
+                    completed = subprocess.run(
+                        [node, str(check_mode), "--json"],
+                        cwd=resolved.path.parent,
+                        text=True,
+                        encoding="utf-8",
+                        errors="replace",
+                        capture_output=True,
+                        timeout=5,
+                        check=True,
+                    )
+                    mode = str(json.loads(completed.stdout).get("mode", "unknown"))
+                except (OSError, subprocess.SubprocessError, json.JSONDecodeError) as exc:
+                    return Availability(
+                        self.capability, True, False, f"bundled image runtime check failed: {exc}", **base
+                    )
+                if mode != "A":
+                    return Availability(
+                        self.capability,
+                        True,
+                        False,
+                        f"bundled image runtime is {mode}; use an available host image generator or enable its API runtime",
+                        **base,
+                    )
 
         version = f" v{resolved.version}" if resolved.version else ""
         mode_text = f", mode {mode}" if mode else ""
@@ -201,6 +205,7 @@ class CapabilityAdapter:
         contracts = {
             "ocr_extract": "Extract every PDF into sequential page-anchored raw Markdown and images under the standard source directories.",
             "kb": "Use the bundled KB contract while the internal builder creates source-anchored units only from repaired/canonical/native text.",
+            "artwork_search": "Search Wikimedia Commons for candidate artworks and archival images. Compare thematic relevance, resolution, creator and collection metadata, and license status. Use only results marked reusable unless rights are independently verified. Record full attribution and the direct source URL.",
             "style": "Read the complete bundled skill, extract rules from at least three cross-register samples, and complete one probe -> critic -> revise calibration.",
             "math_figures": "For requests explicitly marked redraw, read the complete bundled OpenTikZ skill, create an editable standalone-compilable figure, render and inspect one preview, and record a source-hash-bound review. Do not redraw a suitable declared source asset.",
             "decorative_images": "Read the complete bundled image skill and create only non-factual decorative raster imagery. Never use it for definitions, data, proof steps, or precise geometry.",

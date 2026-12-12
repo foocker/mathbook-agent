@@ -260,9 +260,10 @@ def run_agent(
         "MATHBOOK_RUN_DIR": str(exposed_run_dir),
         "MATHBOOK_PROMPT": str(exposed_prompt),
         "MATHBOOK_STAGE": stage,
+        "MATHBOOK_PYTHON": sys.executable,
     })
     status_path.write_text(json.dumps({
-        "status": "running", "command": command, "stage": stage,
+        "status": "starting", "command": command, "stage": stage,
         "started_at": datetime.now().isoformat(),
     }, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     started = time.monotonic()
@@ -270,22 +271,35 @@ def run_agent(
     print(f"[mathbook] run {run_dir.name} started: {stage}", flush=True)
     print("[mathbook] press Ctrl+C (or Ctrl+Break on Windows) to cancel this agent run.", flush=True)
     creationflags = subprocess.CREATE_NEW_PROCESS_GROUP if os.name == "nt" else 0
-    process = subprocess.Popen(
-        command,
-        cwd=execution_root,
-        shell=True,
-        env=env,
-        stdin=subprocess.PIPE,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        bufsize=1,
-        creationflags=creationflags,
-    )
+    try:
+        process = subprocess.Popen(
+            command,
+            cwd=execution_root,
+            shell=True,
+            env=env,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            bufsize=1,
+            creationflags=creationflags,
+        )
+    except KeyboardInterrupt:
+        status_path.write_text(json.dumps({
+            "status": "cancelled", "command": command, "stage": stage,
+            "finished_at": datetime.now().isoformat(),
+        }, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        raise
+    except Exception as exc:
+        status_path.write_text(json.dumps({
+            "status": "failed", "command": command, "stage": stage,
+            "error": str(exc), "finished_at": datetime.now().isoformat(),
+        }, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        raise
     running_payload = json.loads(status_path.read_text(encoding="utf-8"))
-    running_payload["pid"] = process.pid
+    running_payload.update({"status": "running", "pid": process.pid})
     status_path.write_text(json.dumps(running_payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     assert process.stdin and process.stdout and process.stderr
     stdout_thread = threading.Thread(target=_pump, args=(process.stdout, stdout_path, "agent"), daemon=True)
@@ -296,6 +310,7 @@ def run_agent(
     stdout_thread.start()
     stderr_thread.start()
     final_status = "completed"
+    run_error: Exception | None = None
     previous_sigbreak = None
     if os.name == "nt" and hasattr(signal, "SIGBREAK"):
         previous_sigbreak = signal.getsignal(signal.SIGBREAK)
@@ -323,9 +338,18 @@ def run_agent(
         _terminate_process(process)
         returncode = -2
         final_status = "cancelled"
+    except Exception as exc:
+        run_error = exc
+        _terminate_process(process)
+        returncode = process.wait()
+        final_status = "failed"
     finally:
         if previous_sigbreak is not None:
             signal.signal(signal.SIGBREAK, previous_sigbreak)
+        try:
+            process.stdin.close()
+        except OSError:
+            pass
         stdout_thread.join(timeout=3)
         stderr_thread.join(timeout=3)
         process.stdout.close()
@@ -337,6 +361,8 @@ def run_agent(
         "returncode": returncode,
         "finished_at": datetime.now().isoformat(),
     }
+    if run_error is not None:
+        final_payload["error"] = str(run_error)
     final_source_snapshot = _source_integrity_snapshot(config) if initial_source_snapshot is not None else None
     if initial_source_snapshot is not None and final_source_snapshot is not None:
         final_payload.update({
@@ -361,6 +387,9 @@ def run_agent(
     if final_status == "cancelled":
         print("[mathbook] agent cancelled; returning control to the terminal.", flush=True)
         raise KeyboardInterrupt
+    if run_error is not None:
+        print(f"[agent-error] {run_error}; details: {stderr_path}", flush=True)
+        raise run_error
     if returncode != 0:
         print(f"[agent-error] command exited with status {returncode}; details: {stderr_path}", flush=True)
         raise subprocess.CalledProcessError(returncode, command)

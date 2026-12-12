@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import shutil
 import subprocess
 import sys
@@ -113,6 +114,9 @@ def _book_slug(title: str, source: Path) -> str:
 
 
 def _default_agent_command() -> str:
+    configured = os.environ.get("MATHBOOK_AGENT_COMMAND", "").strip()
+    if configured:
+        return configured
     if shutil.which("codex.cmd"):
         return "codex.cmd exec --skip-git-repo-check --sandbox workspace-write -"
     if shutil.which("codex"):
@@ -259,7 +263,8 @@ def command_skills(args: argparse.Namespace) -> int:
         )
     else:
         config = load_config(args.repo)
-    entries = SkillRegistry(config).all(config)
+    registry = SkillRegistry(config)
+    entries = registry.all(config)
     payload = [
         {
             "capability": entry.capability,
@@ -283,7 +288,12 @@ def command_skills(args: argparse.Namespace) -> int:
                 print(f"      resource: {entry['resource']}")
             if entry["manifest"]:
                 print(f"      manifest: {entry['manifest']}")
-    return 1 if any(entry.enabled and not entry.available for entry in entries) else 0
+    return 1 if any(
+        entry.enabled
+        and registry.specs.get(entry.capability, SkillConfig()).required
+        and not entry.available
+        for entry in entries
+    ) else 0
 
 
 def command_templates(args: argparse.Namespace) -> int:
@@ -430,6 +440,7 @@ def command_gate(args: argparse.Namespace) -> int:
     config = load_config(args.repo)
     path, chapter = _gate_path(config, args.target)
     from .biographies import biography_fingerprint
+    from .artifacts import outline_fingerprint
 
     biography = args.target.lower().strip() == "biography"
     expected = (
@@ -437,11 +448,21 @@ def command_gate(args: argparse.Namespace) -> int:
         if chapter and args.decision == "approved"
         else biography_fingerprint(config.root)
         if biography and args.decision == "approved"
+        else outline_fingerprint(config.root)
+        if args.target.lower().strip() == "outline" and args.decision == "approved"
         else ""
     )
     if not path.exists():
         kind = "chapter" if chapter else args.target.lower().strip()
-        fingerprint = chapter_fingerprint(config.root, chapter) if chapter else biography_fingerprint(config.root) if biography else ""
+        fingerprint = (
+            chapter_fingerprint(config.root, chapter)
+            if chapter
+            else biography_fingerprint(config.root)
+            if biography
+            else outline_fingerprint(config.root)
+            if args.target.lower().strip() == "outline"
+            else ""
+        )
         write_gate(path, config.title, kind, fingerprint)
     set_gate_status(path, args.decision, args.notes, expected)
     print(f"Gate {args.decision}: {path}")

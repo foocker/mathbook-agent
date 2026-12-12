@@ -1,7 +1,8 @@
 # MathBook Agent
 
-MathBook Agent is a reusable workflow for writing mathematical books with
-Codex, source-grounded KBs, TeX, figures, review gates, and repair tools.
+MathBook Agent is a reusable, model-agnostic workflow for writing mathematical
+books with source-grounded knowledge bases, TeX, figures, review gates, and
+repair tools.
 
 ## Workspace
 
@@ -24,8 +25,10 @@ experiment, and does not edit `book-resources`.
 
 ## Setup
 
-Required software: Python, `uv`, an authenticated Codex CLI, TeX Live, and PDF
-tools. See [docs/local-install.md](docs/local-install.md) for the complete list.
+Required software includes Python, `uv`, a configured model CLI, TeX Live, and
+PDF tools. Codex is the convenient local default. Other command-line model
+adapters can be selected through `MATHBOOK_AGENT_COMMAND` or `book.toml`. See
+[docs/local-install.md](docs/local-install.md) for the complete list.
 
 ```powershell
 cd mathbook-agent
@@ -57,11 +60,14 @@ PDF, TeX, or Markdown references. Native-source `images/`, `imgs/`, and
 ## Studio Workflow
 
 Studio is the normal interface. It keeps running in the current terminal and
-resumes from saved project state. Generated book directories do not need Git;
-Codex is invoked with its generated-workspace trust check disabled.
+resumes from saved project state. Generated book directories do not need Git.
+The configured model command receives a stage-specific prompt and project
+workspace.
 
 See [docs/studio-workflow.md](docs/studio-workflow.md) for the complete Chinese
 operation flow, menu reference, resume behavior, and blocker guide.
+See [docs/creative-quality.md](docs/creative-quality.md) for model-independent
+editorial standards and how models choose expressive devices.
 
 The default route is:
 
@@ -85,7 +91,7 @@ Common Studio actions:
 | `R` | Repair issues from `problems.md` |
 | `E` | Expand selected chapters |
 | `V` | Process and review figures |
-| `P` | Plan and insert mathematician biographies |
+| `P` | Run model-planned biography insertion (the model selects relevant people) |
 | `N` | Add a reference source |
 | `C` | Run the cover workflow |
 | `W` | Run the afterword/QR workflow (reads chapter TeX only; images/OCR/KB are isolated) |
@@ -119,14 +125,23 @@ book.
   prompt.
 - Chapter 01 requires human approval by default; Chapter 02 is optional; later
   chapters run automatically.
+- Models plan and select useful expressive devices per chapter. Quotations,
+  stories, illustrations, knowledge cards, and activities are options guided by
+  reader value, not human toggles or quota items.
+- Artistic illustrations are search-first. Prefer high-quality artwork or
+  archival images with clear reuse rights and recorded attribution. Generated
+  imagery is a fallback when no suitable reusable work is available.
+- `mathbook.artwork_search` searches Wikimedia Commons and can download a
+  selected reusable, high-resolution result with an attribution sidecar.
 - PDFs pass through OCR and a quality gate. Clean OCR becomes canonical
   directly; scanned or uncertain output is repaired before KB construction.
 - A PDF with a same-named Markdown or TeX source is treated as its layout/image
   companion and skips OCR, repair, and duplicate KB construction.
 - Mathematical figures use the bundled OpenTikZ workflow and hash-bound visual
   review.
-- Optional modules such as biographies, cover, afterword, and QR output are
-  enabled per book.
+- Chapter-level stories and biography passages are model-selected editorial
+  choices. Structured biography boxes, cover, afterword, and QR output remain
+  available as dedicated delivery workflows.
 - New references append to the existing KB and source plan without rebuilding
   unrelated indexes or rewriting approved chapters.
 

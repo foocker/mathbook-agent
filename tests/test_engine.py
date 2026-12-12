@@ -12,7 +12,7 @@ from unittest.mock import patch
 from dataclasses import replace
 from pathlib import Path
 
-from mathbook.artifacts import canonical_blueprint_chapter_count, chapter_fingerprint, find_chapter, is_placeholder, normalize_blueprint_chapter_headings
+from mathbook.artifacts import canonical_blueprint_chapter_count, chapter_fingerprint, find_chapter, is_placeholder, normalize_blueprint_chapter_headings, outline_fingerprint
 from mathbook.config import load_config, write_config
 from mathbook.engine import (
     _chapter_kb_context,
@@ -37,8 +37,9 @@ from mathbook.cli import command_chapters
 from mathbook.cli import command_migrate
 from mathbook.cli import command_skills
 from mathbook.cli import command_issues, command_lint, command_figure_review
-from mathbook.cli import _resolve_experiment_repo, _selected_roles
+from mathbook.cli import _default_agent_command, _resolve_experiment_repo, _selected_roles
 from mathbook.models import AgentConfig, ExperienceConfig, PageBudgetConfig
+from mathbook.engine import _role_prompt
 from mathbook.skills import SkillRegistry
 from mathbook.checks import afterword_check, book_template_check, figure_check, kb_integrity_check, page_budget_check, qr_check, record_chapter_visual_review, repair_integrity_check, tex_lint_check
 from mathbook.issues import parse_problem_inbox
@@ -51,6 +52,7 @@ from mathbook.studio import (
     _expand_selector,
     _print_menu,
     _planned_chapter_count,
+    _read_biography_settings,
     _stage_has_run,
     build_serial,
     load_session,
@@ -60,6 +62,7 @@ from mathbook.studio import (
     run_afterword_workflow,
     run_cover_workflow,
     run_repairs,
+    _role_for_stage,
     save_session,
     studio_loop,
 )
@@ -94,6 +97,8 @@ class MathBookEngineTests(unittest.TestCase):
         return repo, load_config(repo)
 
     def approve(self, path: Path, title: str, kind: str, fingerprint: str = "") -> None:
+        if kind == "outline" and not fingerprint:
+            fingerprint = outline_fingerprint(path.parents[2])
         write_gate(path, title, kind, fingerprint)
         text = path.read_text(encoding="utf-8").replace("Status: pending", "Status: approved")
         path.write_text(text, encoding="utf-8")
@@ -283,6 +288,73 @@ class MathBookEngineTests(unittest.TestCase):
         self.assertEqual(inspect(config).stage, "kb_integrity")
         run_next(config)
         self.assertEqual(inspect(config).stage, "source_review")
+
+    def test_outline_approval_becomes_stale_when_reviewed_artifacts_change(self) -> None:
+        repo, config = self.init_project(".tex")
+        run_next(config)
+        run_next(config)
+        source_gate = repo / "logs" / "human-gates" / "source.md"
+        self.approve(source_gate, config.title, "source", source_fingerprint(config))
+        run_next(config)
+
+        outline_gate = repo / "logs" / "human-gates" / "outline.md"
+        self.approve(outline_gate, config.title, "outline")
+        self.assertEqual(inspect(config).stage, "chapter_01_draft")
+        (repo / "blueprint" / "stage1-blueprint.md").write_text(
+            "# Changed after approval\n\n### 01. Revised Foundations\n",
+            encoding="utf-8",
+        )
+        self.assertEqual(inspect(config).stage, "outline_review")
+        run_next(config)
+        self.assertEqual(gate_status(outline_gate), "pending")
+
+    def test_studio_outline_approval_fingerprints_after_heading_normalization(self) -> None:
+        repo, config = self.init_project(".tex")
+        run_next(config)
+        run_next(config)
+        source_gate = repo / "logs" / "human-gates" / "source.md"
+        self.approve(source_gate, config.title, "source", source_fingerprint(config))
+        run_next(config)
+        outline = repo / "blueprint" / "stage1-blueprint.md"
+        outline.write_text("### 1. Foundations\n", encoding="utf-8")
+        self.assertEqual(inspect(config).stage, "outline_review")
+        self.assertTrue(_approve_current_gate(config))
+        gate = repo / "logs" / "human-gates" / "outline.md"
+        self.assertEqual(gate_status(gate, outline_fingerprint(repo)), "approved")
+
+    def test_config_rejects_string_values_for_boolean_fields(self) -> None:
+        repo, config = self.init_project(".tex")
+        config_path = repo / "book.toml"
+        original = config_path.read_text(encoding="utf-8")
+        cases = [
+            ("figures = true", 'figures = "false"', "modules.figures"),
+            (
+                '[skills.decorative_images]\nadapter = "bundled"\nskill = "gpt-image-2"\nenabled = true',
+                '[skills.decorative_images]\nadapter = "bundled"\nskill = "gpt-image-2"\nenabled = "false"',
+                "skills.decorative_images.enabled",
+            ),
+        ]
+        for old, new, expected in cases:
+            with self.subTest(field=expected):
+                config_path.write_text(original.replace(old, new, 1), encoding="utf-8")
+                with self.assertRaisesRegex(ValueError, expected):
+                    load_config(repo)
+        config_path.write_text(original, encoding="utf-8")
+
+    def test_configured_agent_command_is_provider_neutral_default(self) -> None:
+        with patch.dict(os.environ, {"MATHBOOK_AGENT_COMMAND": "other-agent --input -"}):
+            self.assertEqual(_default_agent_command(), "other-agent --input -")
+
+    def test_agent_spawn_failure_is_recorded_as_terminal_failure(self) -> None:
+        repo, config = self.init_project(".tex")
+        configured = replace(config, agent=AgentConfig(command="fake-agent", timeout_seconds=30))
+        with patch("mathbook.runner.subprocess.Popen", side_effect=OSError("spawn failed")):
+            with self.assertRaisesRegex(OSError, "spawn failed"):
+                run_agent(configured, "test prompt", "spawn-failure")
+        run_dir = next((repo / ".mathbook" / "runs").glob("*-spawn-failure"))
+        record = json.loads((run_dir / "status.json").read_text(encoding="utf-8"))
+        self.assertEqual(record["status"], "failed")
+        self.assertEqual(record["error"], "spawn failed")
 
     def test_successful_agent_stderr_is_labeled_as_activity(self) -> None:
         repo, config = self.init_project(".tex")
@@ -805,6 +877,43 @@ class MathBookEngineTests(unittest.TestCase):
         self.assertIn("Use triangles", prompt)
         self.assertNotIn("SENTINEL-UNRELATED-CONTEXT", prompt)
 
+    def test_chapter_prompt_includes_style_and_model_owned_reader_experience(self) -> None:
+        repo, config = self.init_project(".tex")
+        style = repo / "blueprint" / "style-reference.md"
+        style.write_text("# Style Constitution\n\n- Use concrete imagery.\n", encoding="utf-8")
+        experience = repo / "blueprint" / "reader-experience-plan.md"
+        experience.write_text(
+            "# Reader Experience Plan\n\n| Chapter | Device | Purpose |\n|---|---|---|\n| 01 | Opening quotation | Frame the question |\n",
+            encoding="utf-8",
+        )
+        status = ProjectStatus("chapter_01_draft", "draft Chapter 01", (), current_chapter="01")
+        prompt = _task_prompt(config, status)
+        self.assertIn("## blueprint/style-reference.md", prompt)
+        self.assertIn("Use concrete imagery", prompt)
+        self.assertIn("Opening quotation", prompt)
+        self.assertIn("model-owned editorial choices", prompt)
+        self.assertIn("no quota", prompt)
+        self.assertIn("quotation exact and verifiable", prompt)
+        self.assertIn("search the provided source assets", prompt)
+        self.assertIn("clear reuse rights", prompt)
+
+    def test_studio_uses_configured_quality_role_chains(self) -> None:
+        _, config = self.init_project(".tex")
+        self.assertEqual(_role_for_stage("outline_review", config), config.outline_roles)
+        self.assertEqual(_role_for_stage("chapter_01_draft", config), config.chapter_roles)
+        status = ProjectStatus("outline_review", "prepare outline", ())
+        prompt = _role_prompt(config, status, "figure-planner")
+        self.assertIn("mathbook.artwork_search", prompt)
+        self.assertIn("--min-width 1400", prompt)
+        self.assertIn("rights evidence", prompt)
+
+    def test_biography_settings_leave_people_and_format_to_model(self) -> None:
+        with patch("builtins.input", side_effect=AssertionError("unexpected manual choice")):
+            settings = _read_biography_settings()
+        self.assertEqual(settings.target_count, 0)
+        self.assertEqual(settings.environment, "")
+        self.assertEqual(settings.title_template, "")
+
     def test_cli_defaults_to_one_role_and_full_is_explicit(self) -> None:
         repo, config = self.init_project(".tex")
         run_next(config)
@@ -917,8 +1026,8 @@ class MathBookEngineTests(unittest.TestCase):
         repo, config = self.init_project(".tex")
         run_next(config)
         self.approve(repo / "logs" / "human-gates" / "source.md", config.title, "source")
-        self.approve(repo / "logs" / "human-gates" / "outline.md", config.title, "outline")
         (repo / "blueprint" / "stage1-blueprint.md").write_text("# SENTINEL-LARGE-BLUEPRINT\n", encoding="utf-8")
+        self.approve(repo / "logs" / "human-gates" / "outline.md", config.title, "outline")
         request = repo / ".mathbook" / "figure-requests" / "fig-01.md"
         request.write_text("Draw exactly one relation.", encoding="utf-8")
         status = inspect(config)
@@ -999,10 +1108,23 @@ class MathBookEngineTests(unittest.TestCase):
         self.assertEqual(image_check.status, "info")
         self.assertFalse(any(check.name == "required_skill_decorative_images" for check in status.checks))
 
+    def test_default_image_capability_is_available_to_model_planning(self) -> None:
+        _, config = self.init_project(".tex")
+        self.assertTrue(config.skills["decorative_images"].enabled)
+
+    def test_host_image_generator_does_not_require_bundled_image_runtime(self) -> None:
+        _, config = self.init_project(".tex")
+        with patch.dict(os.environ, {"MATHBOOK_HOST_IMAGEGEN": "1"}), patch(
+            "mathbook.skills.registry.shutil.which", return_value=None
+        ):
+            availability = SkillRegistry(config).availability(config, "decorative_images")
+        self.assertTrue(availability.available, availability.message)
+        self.assertIn("host-native", availability.message)
+
     def test_bundled_registry_is_self_contained(self) -> None:
         repo, config = self.init_project(".tex")
         registry = SkillRegistry(config)
-        with patch.dict(os.environ, {"PADDLEOCR_TOKEN": "test-token"}):
+        with patch.dict(os.environ, {"PADDLEOCR_TOKEN": "test-token", "MATHBOOK_HOST_IMAGEGEN": "1"}):
             entries = {entry.capability: entry for entry in registry.all(config)}
         for capability in ("ocr_extract", "ocr_repair", "kb", "style", "math_figures"):
             entry = entries[capability]
@@ -1022,7 +1144,7 @@ class MathBookEngineTests(unittest.TestCase):
         args.repo = repo
         args.json = True
         output = io.StringIO()
-        with patch.dict(os.environ, {"PADDLEOCR_TOKEN": "test-token"}):
+        with patch.dict(os.environ, {"PADDLEOCR_TOKEN": "test-token", "MATHBOOK_HOST_IMAGEGEN": "1"}):
             with contextlib.redirect_stdout(output):
                 self.assertEqual(command_skills(args), 0)
         payload = json.loads(output.getvalue())
@@ -1030,6 +1152,22 @@ class MathBookEngineTests(unittest.TestCase):
         self.assertEqual(by_name["kb"]["executor"], "internal")
         self.assertTrue(by_name["kb"]["manifest"].endswith("manifest.json"))
         self.assertEqual(by_name["ocr_repair"]["executor"], "tool-agent")
+
+    def test_skills_command_tolerates_unavailable_optional_image_backend(self) -> None:
+        repo, _ = self.init_project(".tex")
+        args = Args()
+        args.repo = repo
+        args.json = True
+        output = io.StringIO()
+        environment = {"PADDLEOCR_TOKEN": "test-token"}
+        with patch.dict(os.environ, environment, clear=False):
+            os.environ.pop("MATHBOOK_HOST_IMAGEGEN", None)
+            with contextlib.redirect_stdout(output):
+                self.assertEqual(command_skills(args), 0)
+        payload = json.loads(output.getvalue())
+        images = next(entry for entry in payload if entry["capability"] == "decorative_images")
+        self.assertTrue(images["enabled"])
+        self.assertFalse(images["available"])
 
     def test_style_contract_requires_rules_gold_samples_and_calibration(self) -> None:
         repo, config = self.init_project(".tex")
@@ -1483,11 +1621,11 @@ class MathBookEngineTests(unittest.TestCase):
         repo, config = self.init_project(".tex")
         run_next(config)
         self.approve(repo / "logs" / "human-gates" / "source.md", config.title, "source")
-        self.approve(repo / "logs" / "human-gates" / "outline.md", config.title, "outline")
         (repo / "blueprint" / "stage1-blueprint.md").write_text(
             "\n".join(f"### {number}. Chapter {number}" for number in range(1, 4)) + "\n",
             encoding="utf-8",
         )
+        self.approve(repo / "logs" / "human-gates" / "outline.md", config.title, "outline")
         self.write_chapter(repo, "01")
         self.approve(repo / "logs" / "human-gates" / "first-chapter-01.md", config.title, "chapter", chapter_fingerprint(repo, "01"))
         configured = replace(config, modules={**config.modules, "biography": True})
