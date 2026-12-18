@@ -2019,7 +2019,9 @@ class MathBookEngineTests(unittest.TestCase):
         pdf.write_bytes(b"pdf")
         with patch("mathbook.viewer._open_path") as opener:
             self.assertTrue(os.path.samefile(run_figure_workflow(config), pdf))
-        opener.assert_called_once_with(pdf)
+        opener.assert_called_once()
+        # Windows may report the same temp path using its short or long name.
+        self.assertTrue(os.path.samefile(opener.call_args.args[0], pdf))
 
         pdf.unlink()
         with self.assertRaisesRegex(FileNotFoundError, "book.pdf is missing"):
