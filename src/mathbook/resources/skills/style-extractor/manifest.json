@@ -1,8 +1,8 @@
 {
   "name": "style-extractor",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "category": "Editorial / Writing-Style Extraction",
-  "description": "Extracts an operational, checkable writing-style constitution from a set of sample texts. Domain-agnostic: any genre or language runs the same method, producing a dimension-organized rule list plus few-shot gold passages to guide generation and support iterative refinement. Produces a per-domain output, not bound to any subject matter.",
+  "description": "Extracts an evidence-backed writing-style guide from supplied samples. Records scope, confidence, and limitations, then calibrates through rule review and an independent comparison with the source texts. Supports sparse or single-register material without inventing unsupported rules.",
   "compat": [
     "claude-code",
     "claude-ai",

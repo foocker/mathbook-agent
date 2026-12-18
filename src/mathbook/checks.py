@@ -253,25 +253,45 @@ def style_contract_check(config: ProjectConfig) -> Check:
     if path is None:
         return Check("style_contract", "block", "style constitution is missing")
     text = path.read_text(encoding="utf-8")
-    rules = re.findall(r"(?m)^\s*[-*]\s+.+", text)
-    has_sources = bool(re.search(r"(?i)(source|sample|来源|范本)", text))
-    has_gold = bool(re.search(r"(?i)(gold|few-shot|金标)", text))
-    has_calibration = bool(re.search(r"(?i)(probe|critic|calibration|校准|互博)", text))
-    has_status = bool(re.search(r"(?i)(final-candidate|status\s*:|状态\s*[：:])", text))
+    rules = re.findall(r"(?m)^\s*[-*]\s+\*\*[^\n]+\*\*", text)
+
+    def section_body(title: str) -> str:
+        match = re.search(rf"(?ims)^##\s+{re.escape(title)}\s*\n(.*?)(?=^##\s+|\Z)", text)
+        return match.group(1).strip() if match else ""
+
+    source_section = section_body("Sources and coverage")
+    exemplar_section = section_body("Short exemplars")
+    calibration_section = section_body("Probe and calibration")
+    has_sources = bool(source_section)
+    has_evidence = bool(re.search(r"(?im)^\s*Evidence:\s*.+", text))
+    has_confidence = bool(re.search(r"(?im)^\s*(Evidence level|Confidence):\s*(broad|moderate|limited)\b", text))
+    has_exemplars_or_reason = bool(exemplar_section) or bool(re.search(r"(?i)no (?:high-confidence )?exemplar|structural description instead", text))
+    has_rule_critic = bool(re.search(r"(?im)^\s*(?:[-*]\s*)?Rule-compliance critic:\s*.+", calibration_section))
+    has_fidelity_critic = bool(re.search(r"(?im)^\s*(?:[-*]\s*)?Independent sample-fidelity critic:\s*.+", calibration_section))
+    has_probe = bool(re.search(r"(?im)^\s*(?:[-*]\s*)?Probe task and new subject matter:\s*.+", calibration_section))
+    has_calibration = bool(calibration_section) and has_probe
+    status_match = re.search(r"(?im)^\s*Status:\s*(provisional|calibrated-candidate)\s*$", text)
+    status = status_match.group(1).lower() if status_match else ""
     missing = [
         label
         for label, present in (
-            ("sources", has_sources),
-            ("five-or-more rules", len(rules) >= 5),
-            ("gold/few-shot samples", has_gold),
-            ("probe/critic calibration", has_calibration),
-            ("candidate status", has_status),
+            ("source scope and coverage", has_sources),
+            ("evidence and confidence", has_evidence and has_confidence),
+            ("at least one operational rule", bool(rules)),
+            ("short exemplars or a structural example", has_exemplars_or_reason),
+            ("probe task", has_probe),
+            ("rule-compliance review", has_rule_critic),
+            ("independent sample-fidelity review", has_fidelity_critic),
+            ("probe calibration", has_calibration),
+            ("provisional or calibrated-candidate status", bool(status)),
         )
         if not present
     ]
     if missing:
         return Check("style_contract", "block", "incomplete style constitution: " + ", ".join(missing))
-    return Check("style_contract", "pass", f"validated {path.relative_to(config.root).as_posix()} ({len(rules)} rules)")
+    if status == "provisional":
+        return Check("style_contract", "warn", f"validated provisional style guide {path.relative_to(config.root).as_posix()} ({len(rules)} rules); preserve its stated scope and limitations")
+    return Check("style_contract", "pass", f"validated calibrated candidate {path.relative_to(config.root).as_posix()} ({len(rules)} rules)")
 
 
 def chapter_wiring_check(root: Path, chapter: str) -> Check:

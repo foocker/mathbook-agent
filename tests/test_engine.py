@@ -41,7 +41,7 @@ from mathbook.cli import _default_agent_command, _resolve_experiment_repo, _sele
 from mathbook.models import AgentConfig, ExperienceConfig, PageBudgetConfig
 from mathbook.engine import _role_prompt
 from mathbook.skills import SkillRegistry
-from mathbook.checks import afterword_check, book_template_check, figure_check, kb_integrity_check, page_budget_check, qr_check, record_chapter_visual_review, repair_integrity_check, tex_lint_check
+from mathbook.checks import afterword_check, book_template_check, figure_check, kb_integrity_check, page_budget_check, qr_check, record_chapter_visual_review, repair_integrity_check, style_contract_check, tex_lint_check
 from mathbook.issues import parse_problem_inbox
 from mathbook.studio import (
     StudioSession,
@@ -1260,7 +1260,7 @@ class MathBookEngineTests(unittest.TestCase):
         self.assertEqual(entries["ocr_extract"].executor, "tool")
         self.assertEqual(entries["ocr_repair"].executor, "tool-agent")
         self.assertEqual(entries["kb"].executor, "internal")
-        self.assertEqual(entries["style"].version, "1.0.0")
+        self.assertEqual(entries["style"].version, "1.1.0")
         self.assertEqual(entries["math_figures"].version, "0.2.0")
         opentikz_root = entries["math_figures"].resource.parent.parent.parent
         self.assertTrue((opentikz_root / "docs" / "DESIGN_GUIDE.md").exists())
@@ -1301,7 +1301,7 @@ class MathBookEngineTests(unittest.TestCase):
         self.assertTrue(images["enabled"])
         self.assertFalse(images["available"])
 
-    def test_style_contract_requires_rules_gold_samples_and_calibration(self) -> None:
+    def test_style_contract_requires_evidence_and_two_independent_reviews(self) -> None:
         repo, config = self.init_project(".tex")
         run_next(config)
         self.approve(repo / "logs" / "human-gates" / "source.md", config.title, "source")
@@ -1311,14 +1311,57 @@ class MathBookEngineTests(unittest.TestCase):
         contract.parent.mkdir(parents=True, exist_ok=True)
         contract.write_text("# Style\n\n- One rule.\n", encoding="utf-8")
         self.assertEqual(inspect(config).stage, "style_calibration")
+        incomplete = style_contract_check(config)
+        self.assertEqual(incomplete.status, "block")
+        self.assertIn("independent sample-fidelity review", incomplete.message)
         contract.write_text(
             "# Style Constitution\n\n"
-            "Status: final-candidate\nSource samples: opening, explanation, ending.\n\n"
-            "## Rules\n- Rule one.\n- Rule two.\n- Rule three.\n- Rule four.\n- Rule five.\n\n"
-            "## Gold few-shot samples\nGold sample.\n\n"
-            "## Probe critic calibration\nProbe completed; critic findings were applied.\n",
+            "Status: calibrated-candidate\nEvidence level: moderate\nScope: expository passages.\n\n"
+            "## Sources and coverage\n- One style manuscript; opening, explanation, ending.\n\n"
+            "## Evidence-backed rules\n"
+            "- **Sentence rhythm — preference — exposition — moderate**\n  Rule: Vary sentence length.\n  Evidence: source section, excerpt: short then long.\n  Check: compare adjacent sentences.\n"
+            "\n"
+            "## Short exemplars\n- source section — 'Consider this case.' Demonstrates direct address.\n\n"
+            "## Probe and calibration\n"
+            "- Probe task and new subject matter: a new example.\n"
+            "- Rule-compliance critic: pass, partial, fail by rule.\n"
+            "- Independent sample-fidelity critic: compared directly with source; moderate confidence.\n"
+            "- Revisions made: clarified scope.\n",
             encoding="utf-8",
         )
+        self.assertEqual(style_contract_check(config).status, "pass")
+        self.assertEqual(inspect(config).stage, "outline_review")
+
+    def test_style_adapter_does_not_require_unavailable_registers(self) -> None:
+        _, config = self.init_project(".tex")
+        action = SkillRegistry(config).action(config, "style", "style_calibration")
+        self.assertIn("Do not require multiple registers when they are not present", action.instructions)
+        self.assertIn("independent direct comparison against the samples", action.instructions)
+
+    def test_sparse_style_samples_can_continue_with_a_provisional_guide(self) -> None:
+        repo, config = self.init_project(".tex")
+        run_next(config)
+        self.approve(repo / "logs" / "human-gates" / "source.md", config.title, "source")
+        reference = repo / "sources" / "style-reference" / "samples.md"
+        reference.write_text("# One short explanatory sample\nA short sentence. Then a longer explanation.\n", encoding="utf-8")
+        contract = repo / "blueprint" / "style-reference.md"
+        contract.parent.mkdir(parents=True, exist_ok=True)
+        contract.write_text(
+            "# Style Constitution\n\n"
+            "Status: provisional\nEvidence level: limited\nScope: this short explanatory passage only.\n\n"
+            "## Sources and coverage\n- One short sample; no other registers are available.\n\n"
+            "## Evidence-backed rules\n"
+            "- **Sentence rhythm — preference — limited**\n  Rule: Allow a short sentence to introduce a longer explanation.\n  Evidence: sample, excerpt: 'A short sentence.'\n  Check: compare neighboring sentence lengths.\n\n"
+            "## Short exemplars\nNo high-confidence exemplar is available.\n\n"
+            "## Probe and calibration\n"
+            "- Probe task and new subject matter: explain a new idea.\n"
+            "- Rule-compliance critic: partial; the rule applies narrowly.\n"
+            "- Independent sample-fidelity critic: direct comparison is limited by one short sample.\n"
+            "- Revisions made: kept the guide provisional.\n",
+            encoding="utf-8",
+        )
+        check = style_contract_check(config)
+        self.assertEqual(check.status, "warn")
         self.assertEqual(inspect(config).stage, "outline_review")
 
     def test_decorative_image_requires_prompt_and_hash_review(self) -> None:
