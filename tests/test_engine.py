@@ -1308,6 +1308,10 @@ class MathBookEngineTests(unittest.TestCase):
         self.assertEqual(entries["kb"].executor, "internal")
         self.assertEqual(entries["kb"].version, "1.1.0")
         self.assertIn("Excel 不受支持", entries["kb"].resource.read_text(encoding="utf-8"))
+        self.assertEqual(entries["biographies"].version, "0.2.0")
+        biography_skill = entries["biographies"].resource.read_text(encoding="utf-8")
+        self.assertIn("It does not enable, plan, or generate chapter stories", biography_skill)
+        self.assertIn("Prefer primary sources or reliable scholarly and institutional references", biography_skill)
         self.assertEqual(entries["style"].version, "1.1.0")
         self.assertEqual(entries["math_figures"].version, "0.2.0")
         opentikz_root = entries["math_figures"].resource.parent.parent.parent

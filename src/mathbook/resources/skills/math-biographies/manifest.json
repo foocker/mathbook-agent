@@ -1,5 +1,5 @@
 {
   "name": "math-biographies",
-  "version": "0.1.0",
-  "description": "Whole-book planning and insertion contract for sourced, non-repeating mathematician biographies"
+  "version": "0.2.0",
+  "description": "Optional MathBook capability for evidence-backed, non-repeating structured mathematician biographies. Stories, quotations, and illustrations are controlled by separate project settings and workflows."
 }

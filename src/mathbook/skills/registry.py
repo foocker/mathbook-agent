@@ -210,7 +210,7 @@ class CapabilityAdapter:
             "math_figures": "For requests explicitly marked redraw, read the complete bundled OpenTikZ skill, create an editable standalone-compilable figure, render and inspect one preview, and record a source-hash-bound review. Do not redraw a suitable declared source asset.",
             "decorative_images": "Read the complete bundled image skill and create only non-factual decorative raster imagery. Never use it for definitions, data, proof steps, or precise geometry.",
             "ocr_repair": "Repair raw OCR into canonical text with sequential page anchors, image integrity, repair notes, and a machine-readable report.",
-            "biographies": "Plan the whole book before insertion, use only chapter-relevant people, cite factual sources, apply project-configured formatting, and maintain a plan-hash-bound no-duplicate ledger.",
+            "biographies": "When the optional biography module is enabled, handle only structured mathematician biography inserts. Keep stories, quotations, and illustrations on their separate project-configured workflows. Plan relevant people for the whole book, verify factual sources, apply configured formatting, and maintain a plan-hash-bound no-duplicate ledger.",
         }
         return SkillAction(
             self.capability,
