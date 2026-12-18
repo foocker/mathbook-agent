@@ -16,6 +16,7 @@ from mathbook.artifacts import canonical_blueprint_chapter_count, chapter_finger
 from mathbook.config import load_config, write_config
 from mathbook.engine import (
     _chapter_kb_context,
+    _query_terms,
     _prepare_afterword_workspace,
     _task_prompt,
     ensure_afterword_wiring,
@@ -515,18 +516,26 @@ class MathBookEngineTests(unittest.TestCase):
         chapter = repo / "chapters" / "01-draft.tex"
         chapter.write_text("\\chapter{Visual geometry}\n", encoding="utf-8")
         (repo / "claims" / "01.json").write_text(
-            '{"chapter":"01","claims":[{"sources":[{"unit_id":"unit-aaa"}]}]}\n',
+            '{"chapter":"01","claims":[{"sources":[{"unit_id":"source-l3-0123456789"}]}]}\n',
             encoding="utf-8",
         )
         kb = repo / "sources" / "kb" / "source.units.jsonl"
         kb.parent.mkdir(parents=True, exist_ok=True)
         kb.write_text(
-            json.dumps({"id": "unit-aaa", "heading": "Relevant", "text": "Triangle construction."}) + "\n"
-            + json.dumps({"id": "unit-bbb", "heading": "Irrelevant", "text": "Gauss Bonnet curvature."}) + "\n",
+            json.dumps({
+                "id": "source-l3-0123456789",
+                "heading": "Relevant",
+                "text": "Triangle construction.",
+                "source_file": "sources/repaired/source.md",
+                "source_stage": "repaired",
+                "page": 8,
+                "anchors": {"line_start": 101, "line_end": 108},
+            }) + "\n"
+            + json.dumps({"id": "source-l5-abcdef0123", "heading": "Irrelevant", "text": "Gauss Bonnet curvature."}) + "\n",
             encoding="utf-8",
         )
         (repo / "blueprint" / "stage1-blueprint.md").write_text(
-            "### 1. Visual geometry\n- Core source: `unit-aaa`.\n\n### 2. Next\n- Core source: `unit-bbb`.\n",
+            "### 1. Visual geometry\n- Core source: `source-l3-0123456789`.\n\n### 2. Next\n- Core source: `source-l5-abcdef0123`.\n",
             encoding="utf-8",
         )
         status = ProjectStatus("chapter_01_draft", "revise Chapter 01", (), current_chapter="01")
@@ -535,11 +544,48 @@ class MathBookEngineTests(unittest.TestCase):
             status,
             "Role: chapter-reviser\nRole contract: revise.\n\nAdditional human instruction:\nAdd figures.",
         )
-        self.assertIn("unit-aaa", _chapter_kb_context(repo, "01"))
-        self.assertNotIn("unit-bbb", _chapter_kb_context(repo, "01"))
+        kb_context = _chapter_kb_context(repo, "01")
+        self.assertIn("source-l3-0123456789", kb_context)
+        self.assertIn("page 8", kb_context)
+        self.assertIn("lines 101-108", kb_context)
+        self.assertNotIn("source-l5-abcdef0123", kb_context)
         self.assertIn("Do not recursively enumerate", prompt)
         self.assertIn("do not list OCR images", prompt)
         self.assertNotIn("Gauss Bonnet curvature", prompt)
+
+    def test_chapter_kb_context_falls_back_when_explicit_unit_id_is_stale(self) -> None:
+        repo, _ = self.init_project(".tex")
+        chapter = repo / "chapters" / "01-draft.tex"
+        chapter.write_text("\\chapter{正交投影}\n", encoding="utf-8")
+        (repo / "claims" / "01.json").write_text(
+            '{"chapter":"01","claims":[{"sources":[{"unit_id":"missing-l9-0123456789"}]}]}\n',
+            encoding="utf-8",
+        )
+        (repo / "blueprint" / "stage1-blueprint.md").write_text(
+            "### 1. 正交投影\n本章讨论正交投影与向量分解。\n\n### 2. 其他主题\n无关内容。\n",
+            encoding="utf-8",
+        )
+        kb = repo / "sources" / "kb" / "source.units.jsonl"
+        kb.parent.mkdir(parents=True, exist_ok=True)
+        kb.write_text(
+            json.dumps({"id": "source-l2-0123456789", "heading": "正交投影", "text": "向量的正交投影与分解。"}) + "\n"
+            + json.dumps({"id": "source-l7-abcdef0123", "heading": "球面曲率", "text": "Gauss Bonnet curvature."}) + "\n",
+            encoding="utf-8",
+        )
+
+        context = _chapter_kb_context(repo, "01")
+        self.assertIn("未找到明确引用的单元 ID", context)
+        self.assertIn("source-l2-0123456789", context)
+        self.assertNotIn("source-l7-abcdef0123", context)
+
+    def test_kb_query_terms_keep_math_terms_and_ignore_boilerplate(self) -> None:
+        terms = _query_terms("本章讨论特征值与向量空间，使用 \\alpha 和 \\frac{a}{b} eigenvalue.")
+        self.assertIn("特征值", terms)
+        self.assertIn("向量", terms)
+        self.assertIn("alpha", terms)
+        self.assertIn("eigenvalue", terms)
+        self.assertNotIn("frac", terms)
+        self.assertNotIn("chapter", terms)
 
     def test_workspace_upgrade_never_removes_nonempty_git_metadata(self) -> None:
         repo, _ = self.init_project(".tex")
@@ -1260,6 +1306,8 @@ class MathBookEngineTests(unittest.TestCase):
         self.assertEqual(entries["ocr_extract"].executor, "tool")
         self.assertEqual(entries["ocr_repair"].executor, "tool-agent")
         self.assertEqual(entries["kb"].executor, "internal")
+        self.assertEqual(entries["kb"].version, "1.1.0")
+        self.assertIn("Excel 不受支持", entries["kb"].resource.read_text(encoding="utf-8"))
         self.assertEqual(entries["style"].version, "1.1.0")
         self.assertEqual(entries["math_figures"].version, "0.2.0")
         opentikz_root = entries["math_figures"].resource.parent.parent.parent

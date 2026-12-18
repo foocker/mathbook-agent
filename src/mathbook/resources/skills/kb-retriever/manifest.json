@@ -1,8 +1,8 @@
 {
   "name": "kb-retriever",
-  "version": "1.0.1",
+  "version": "1.1.0",
   "category": "Retrieval / Local Knowledge Base",
-  "description": "Local knowledge-base retriever with progressive search. Navigates layered data_structure.md indexes, enforces learn-before-process for PDF and Excel, bounds retrieval to at most five rounds, and answers with sources.",
+  "description": "MathBook local-source retrieval with exact unit-ID lookup, chapter-scoped relevance search, and source-anchor verification. Uses repaired/canonical Markdown and native Markdown/TeX units. PDF ingestion follows the MathBook OCR and repair workflow. Excel is unsupported.",
   "homepage": "https://github.com/ConardLi/garden-skills/tree/main/skills/kb-retriever",
   "compat": [
     "claude-code",

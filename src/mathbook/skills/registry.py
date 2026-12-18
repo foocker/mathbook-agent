@@ -204,7 +204,7 @@ class CapabilityAdapter:
             raise FileNotFoundError(availability.message)
         contracts = {
             "ocr_extract": "Extract every PDF into sequential page-anchored raw Markdown and images under the standard source directories.",
-            "kb": "Use the bundled KB contract while the internal builder creates source-anchored units only from repaired/canonical/native text.",
+            "kb": "Use the MathBook KB contract. Check explicitly referenced unit IDs first, then search by the current chapter's scope. Verify source anchors and cite only repaired/canonical/native units.",
             "artwork_search": "Search Wikimedia Commons for candidate artworks and archival images. Compare thematic relevance, resolution, creator and collection metadata, and license status. Use only results marked reusable unless rights are independently verified. Record full attribution and the direct source URL.",
             "style": "Read the complete bundled skill. Inventory the available style samples and their scope, extract only patterns supported by evidence, state confidence and limitations, and calibrate with both a rule-compliance critic and an independent direct comparison against the samples. Do not require multiple registers when they are not present.",
             "math_figures": "For requests explicitly marked redraw, read the complete bundled OpenTikZ skill, create an editable standalone-compilable figure, render and inspect one preview, and record a source-hash-bound review. Do not redraw a suitable declared source asset.",

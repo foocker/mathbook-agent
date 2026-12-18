@@ -457,10 +457,35 @@ def _write_chapter_workspace(root: Path, chapter: str) -> Path:
 
 
 def _query_terms(text: str) -> set[str]:
-    terms = {token.lower() for token in re.findall(r"[A-Za-z][A-Za-z0-9_-]{2,}|[\u4e00-\u9fff]{2,}", text)}
-    cjk = "".join(re.findall(r"[\u4e00-\u9fff]", text))
-    terms.update(cjk[index : index + 2] for index in range(max(0, len(cjk) - 1)))
-    return {term for term in terms if len(term) >= 2}
+    english_stopwords = {
+        "about", "also", "and", "are", "chapter", "from", "into", "its", "more",
+        "section", "some", "that", "the", "their", "there", "these", "this", "those",
+        "through", "with", "begin", "displaystyle", "end", "eqref", "frac", "hspace",
+        "label", "left", "mathbb", "mathcal", "mathbf", "mathrm", "operatorname", "quad",
+        "ref", "right", "text", "vspace",
+    }
+    chinese_stopwords = {
+        "本章", "本书", "本节", "一个", "一些", "以及", "介绍", "可以", "其中",
+        "内容", "因此", "对于", "如果", "我们", "相关", "这个", "这些", "通过",
+        "进行", "需要", "问题",
+    }
+    function_chars = set("的了和与及在是有把被而或且")
+    terms = {
+        token.lstrip("\\").lower()
+        for token in re.findall(r"\\[A-Za-z]+|[A-Za-z][A-Za-z0-9]*(?:[_-][A-Za-z0-9]+)*", text)
+        if len(token.lstrip("\\")) >= 3 and token.lstrip("\\").lower() not in english_stopwords
+    }
+    for run in re.findall(r"[\u4e00-\u9fff]+", text):
+        if 2 <= len(run) <= 10 and run not in chinese_stopwords and not function_chars.intersection(run):
+            terms.add(run)
+        for size in (2, 3):
+            terms.update(
+                gram
+                for index in range(len(run) - size + 1)
+                if (gram := run[index : index + size]) not in chinese_stopwords
+                and not function_chars.intersection(gram)
+            )
+    return terms
 
 
 def _chapter_blueprint_section(root: Path, chapter: str) -> str:
@@ -481,49 +506,116 @@ def _chapter_source_unit_ids(root: Path, chapter: str) -> set[str]:
     for path in (root / "claims" / f"{chapter}.json", find_chapter(root, chapter)):
         if path and path.exists():
             texts.append(path.read_text(encoding="utf-8")[:32000])
-    return set(re.findall(r"\bunit-[0-9a-f]+\b", "\n".join(texts), flags=re.IGNORECASE))
+    unit_ids = re.findall(
+        r"\b(?:unit-[0-9a-f]+|[a-z0-9][a-z0-9_-]*-l\d+-[0-9a-f]{10})\b",
+        "\n".join(texts),
+        flags=re.IGNORECASE,
+    )
+    return set(unit_ids)
 
 
-def _chapter_kb_context(root: Path, chapter: str, limit: int = 10) -> str:
-    explicit_ids = _chapter_source_unit_ids(root, chapter)
-    if explicit_ids:
-        selected: list[tuple[str, dict]] = []
-        for index in sorted((root / "sources" / "kb").glob("*.units.jsonl")):
-            for line in index.read_text(encoding="utf-8").splitlines():
+def _iter_kb_units(root: Path):
+    for index in sorted((root / "sources" / "kb").glob("*.units.jsonl")):
+        try:
+            handle = index.open("r", encoding="utf-8")
+        except OSError:
+            continue
+        with handle:
+            for line in handle:
                 try:
                     unit = json.loads(line)
                 except json.JSONDecodeError:
                     continue
-                if str(unit.get("id", "")) in explicit_ids:
-                    selected.append((index.name, unit))
-        return _format_kb_units(selected[:limit])
+                if isinstance(unit, dict):
+                    yield index.name, unit
 
-    query_parts: list[str] = []
+
+def _unit_term_score(unit: dict, terms: set[str]) -> int:
+    heading = str(unit.get("heading", "")).lower()
+    body = str(unit.get("text", "")).lower()
+    heading_words = set(re.findall(r"[a-z][a-z0-9]*(?:[_-][a-z0-9]+)*", heading))
+    body_words = set(re.findall(r"[a-z][a-z0-9]*(?:[_-][a-z0-9]+)*", body))
+    score = 0
+    for term in terms:
+        if term.isascii():
+            in_heading = term in heading_words
+            in_body = term in body_words
+        else:
+            in_heading = term in heading
+            in_body = term in body
+        weight = min(5, len(term))
+        if in_heading:
+            score += 4 * weight
+        elif in_body:
+            score += weight
+    return score
+
+
+def _chapter_kb_context(root: Path, chapter: str, limit: int = 10) -> str:
+    limit = max(0, limit)
+    if limit == 0:
+        return ""
+    explicit_ids = _chapter_source_unit_ids(root, chapter)
+    exact: list[tuple[str, dict]] = []
+    scored: list[tuple[int, str, dict]] = []
+    matched_ids: set[str] = set()
+    query_parts = [_chapter_blueprint_section(root, chapter)]
     chapter_file = find_chapter(root, chapter)
     if chapter_file:
-        query_parts.append(chapter_file.read_text(encoding="utf-8")[:4000])
+        try:
+            with chapter_file.open("r", encoding="utf-8") as handle:
+                query_parts.append(handle.read(4000))
+        except OSError:
+            pass
     chapter_number = str(int(chapter)) if chapter.isdigit() else chapter
-    for name in ("source-map.md", "narrative-arc.md", "page-budget.md", "stage1-blueprint.md"):
+    for name in ("source-map.md", "narrative-arc.md", "page-budget.md"):
         path = root / "blueprint" / name
         if not path.exists():
             continue
         lines = path.read_text(encoding="utf-8").splitlines()
-        matching = [line for line in lines if re.search(rf"(?:^|\|)\s*0*{re.escape(chapter_number)}(?:\s|--|\|)", line)]
-        query_parts.extend(matching or lines[:20])
-    terms = _query_terms("\n".join(query_parts))
-    scored: list[tuple[int, str, dict]] = []
-    for index in sorted((root / "sources" / "kb").glob("*.units.jsonl")):
-        for line in index.read_text(encoding="utf-8").splitlines():
-            try:
-                unit = json.loads(line)
-            except json.JSONDecodeError:
-                continue
-            haystack = f"{unit.get('heading', '')}\n{unit.get('text', '')}".lower()
-            score = sum(3 if term in str(unit.get("heading", "")).lower() else 1 for term in terms if term in haystack)
+        matching = [
+            line for line in lines
+            if re.search(rf"(?:^|\|)\s*0*{re.escape(chapter_number)}(?:\s|--|\|)", line)
+        ]
+        query_parts.extend(matching)
+    terms = _query_terms("\n".join(part for part in query_parts if part))
+
+    for index_name, unit in _iter_kb_units(root):
+        unit_id = str(unit.get("id", ""))
+        if unit_id in explicit_ids:
+            exact.append((index_name, unit))
+            matched_ids.add(unit_id)
+        elif terms:
+            score = _unit_term_score(unit, terms)
             if score:
-                scored.append((score, index.name, unit))
+                scored.append((score, index_name, unit))
+
+    warning = ""
+    missing_ids = explicit_ids - matched_ids
+    if missing_ids:
+        requested = ", ".join(sorted(missing_ids)[:8])
+        warning = f"来源索引警告：未找到明确引用的单元 ID：{requested}。不要引用缺失的 ID。"
+
+    if not terms:
+        exact.sort(key=lambda item: (item[0], str(item[1].get("id", ""))))
+        context = _format_kb_units(exact[:limit])
+        return f"{warning}\n\n{context}" if warning and context else context or warning
+
     selected = sorted(scored, key=lambda item: (-item[0], item[1], str(item[2].get("id", ""))))[:limit]
-    return _format_kb_units([(index_name, unit) for _, index_name, unit in selected])
+    exact.sort(key=lambda item: (item[0], str(item[1].get("id", ""))))
+    if explicit_ids:
+        selected_units = exact[:limit]
+        if missing_ids:
+            selected_units.extend(
+                (index_name, unit)
+                for _, index_name, unit in selected[: max(0, limit - len(selected_units))]
+            )
+    else:
+        selected_units = [(index_name, unit) for _, index_name, unit in selected]
+    context = _format_kb_units(selected_units)
+    if warning and context:
+        return f"{warning}\n以下包含已命中的明确引用及当前章节的相关候选，请逐条核实后使用。\n\n{context}"
+    return context or warning
 
 
 def _format_kb_units(selected: list[tuple[str, dict]]) -> str:
@@ -532,10 +624,22 @@ def _format_kb_units(selected: list[tuple[str, dict]]) -> str:
         text = str(unit.get("text", "")).strip()
         if len(text) > 1800:
             text = text[:1750].rstrip() + "\n[... clipped ...]"
+        anchors = unit.get("anchors") if isinstance(unit.get("anchors"), dict) else {}
+        line_start = anchors.get("line_start", unit.get("line_start"))
+        line_end = anchors.get("line_end", unit.get("line_end"))
+        location = []
+        if unit.get("page") is not None:
+            location.append(f"page {unit['page']}")
+        if line_start is not None:
+            line_range = str(line_start) if line_end in (None, line_start) else f"{line_start}-{line_end}"
+            location.append(f"lines {line_range}")
+        details = [str(unit.get("source_stage", "")).strip(), ", ".join(location)]
+        details = [item for item in details if item]
+        source_detail = f" ({' | '.join(details)})" if details else ""
         blocks.append(
             f"### {unit.get('id', '')} ({index_name})\n"
             f"Heading: {unit.get('heading', '')}\n"
-            f"Source: {unit.get('source_file', '')}\n\n{text}"
+            f"Source: {unit.get('source_file', '')}{source_detail}\n\n{text}"
         )
     return "\n\n".join(blocks)
 
