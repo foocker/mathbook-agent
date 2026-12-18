@@ -15,7 +15,7 @@ from pathlib import Path
 
 from dotenv import load_dotenv
 
-from .config import DEFAULT_SKILLS, load_config, write_config
+from .config import DEFAULT_EDITORIAL_FEATURES, DEFAULT_SKILLS, load_config, write_config
 from .engine import draft_chapter_once, fix_next, inspect, run_next
 from .experience import capture_experiment, ingest_experiment_summary, load_experience_store, render_experience_store
 from .issues import load_issue_registry, parse_problem_inbox, write_issue_registry
@@ -231,9 +231,24 @@ def command_init(args: argparse.Namespace) -> int:
         source_path=destinations[0].relative_to(root).as_posix(),
         source_kind=kinds[0] if len(set(kinds)) == 1 else "mixed",
         template=template_id,
+        project_setup_complete=not getattr(args, "require_project_setup", False),
+        editorial_features=dict(DEFAULT_EDITORIAL_FEATURES),
         source_paths=tuple(destination.relative_to(root).as_posix() for destination in destinations),
         source_ids=_unique_source_ids(destinations, kinds),
         chapter_count=args.chapter_count,
+        modules={
+            "book_template": True,
+            "source_integrity": True,
+            "chapter_wiring": True,
+            "claims": True,
+            "figures": True,
+            "tex_lint": True,
+            "consistency": True,
+            "biography": False,
+            "afterword": False,
+            "qr": False,
+            "cover": False,
+        },
         agent=AgentConfig(command=agent_command, timeout_seconds=getattr(args, "agent_timeout", 1800)),
         skills={
             "ocr_extract": SkillConfig(adapter="bundled", tool="tools/ppocrvl1.6_api.py", required=True, command=getattr(args, "ocr_command", "")),
@@ -322,7 +337,7 @@ def command_run(args: argparse.Namespace) -> int:
     if args.until_blocked:
         automatic = {
             "ocr_extract", "ocr_repair", "source_integrity", "kb_build", "kb_integrity", "source_review", "outline_review",
-            "style_calibration", "figure_authoring", "figure_review", "decorative_image", "serial_ready",
+            "style_calibration", "figure_authoring", "figure_review", "decorative_image", "chapter_01_quality", "serial_ready",
             "consistency_review", "afterword", "qr_review", "cover_authoring",
         }
         status = inspect(config)
@@ -745,6 +760,7 @@ def build_parser() -> argparse.ArgumentParser:
     init.add_argument("--agent-command", default=None, help="agent command; defaults to Codex from PATH")
     init.add_argument("--agent-timeout", type=int, default=1800)
     init.add_argument("--ocr-command", default="", help="command that writes Markdown/images to MATHBOOK_OCR_RAW_DIR and MATHBOOK_OCR_IMAGES_DIR")
+    init.set_defaults(require_project_setup=True)
     init.set_defaults(func=command_init)
 
     for name, func, help_text in [

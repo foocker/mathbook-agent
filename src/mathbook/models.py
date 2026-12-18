@@ -55,6 +55,8 @@ class ProjectConfig:
     source_path: str
     source_kind: str
     template: str = "elegantbook"
+    project_setup_complete: bool = True
+    editorial_features: dict[str, bool] = field(default_factory=dict)
     source_paths: tuple[str, ...] = ()
     source_ids: tuple[str, ...] = ()
     added_source_ids: tuple[str, ...] = ()

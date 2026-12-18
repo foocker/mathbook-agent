@@ -1,10 +1,8 @@
-# Skill: OpenTikZ layout
+# OpenTikZ layout reference
 
-How to **position and arrange** nodes in an OpenTikZ figure — place blocks
-relative to each other, align rows and columns, distribute evenly, and fit a
-figure to a paper column. This is the skill to follow when a user says *"space
-these evenly"*, *"align these blocks"*, *"stack it vertically"*, *"make it two
-rows"*, or *"fit it to a CVPR column"*.
+How to **position and arrange** nodes in an OpenTikZ figure. These techniques
+support geometric constructions, graphs, plots, process diagrams, and explanatory
+panels.
 
 The goal is **relative, parametric** placement: a figure whose spacing is driven
 by a few named distances, so it can be re-flowed or rescaled without rewriting
@@ -63,10 +61,9 @@ than hand-placing each — so adding/removing one re-spaces automatically:
   \node[block] at ({(\i-1)/(\N-1)*\span}, 0) {\i};
 ```
 
-Changing `\N` re-distributes everything; this is how skills "add a layer" or
-"use 6 neurons instead of 4" without disturbing alignment.
+Changing `\N` re-distributes repeated elements without disturbing alignment.
 
-## Fitting a figure to a paper column
+## Fitting a figure to the book page
 
 Conceptual figures usually need to land at a fixed text width. Three levers, in
 order of preference:
@@ -79,13 +76,8 @@ order of preference:
 3. **Wrap in `\resizebox`** as a last resort to hit an exact width:
    `\resizebox{\columnwidth}{!}{ ... tikzpicture ... }`.
 
-Common targets (single text column):
-
-| Venue style              | Single column | Full text width |
-|--------------------------|---------------|-----------------|
-| IEEE / CVPR two-column   | ~3.25 in      | ~7.0 in         |
-| ACL / NeurIPS            | ~3.2 in       | ~5.5 in (1-col) |
-| Beamer slide (4:3)       | —             | ~4.5 in usable  |
+Choose the target width from the book's text block and the figure's purpose.
+Render at that final size before deciding that the labels remain readable.
 
 Keep `\documentclass[border=...]{standalone}` while authoring; the consumer wraps
 the figure in `figure`/`\includegraphics` or pastes the `tikzpicture` directly.
@@ -100,15 +92,15 @@ the figure in `figure`/`\includegraphics` or pastes the `tikzpicture` directly.
   of the relative graph follows.
 - **"Make it N wide / tall"** → change the count `\N` (and/or `node distance`),
   not the coordinates.
-- **"Fit a CVPR/NeurIPS column"** → tighten `node distance` first; if still wide,
+- **"Fit the book page"** → tighten `node distance` first; if still wide,
   add `scale=…, transform shape`; only then `\resizebox{\columnwidth}{!}{…}`.
 
 ## Constraints
 
 - Prefer **relative** placement (`positioning`) and **named distances** over
   absolute coordinates, so the figure stays re-flowable and AI-editable.
-- Keep node **names semantic** (see `[[docs/DESIGN_GUIDE.md]]`) — layout edits
-  target nodes by name; a renamed node breaks the template's edit contract.
+- Keep node **names semantic** (see `[[docs/DESIGN_GUIDE.md]]`) so the structure
+  remains understandable when the figure changes.
 - When scaling to fit, use `transform shape` so text scales with the drawing;
   a scaled picture with unscaled labels reads as broken.
 - One `node distance` (or a small set of named steps) per figure — don't mix ad

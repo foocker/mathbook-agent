@@ -14,7 +14,7 @@ from pathlib import Path
 from .artifacts import canonical_blueprint_chapter_count, chapter_fingerprint, find_chapter, is_placeholder, normalize_blueprint_chapter_headings, outline_fingerprint, planned_chapter_count
 from .biographies import biography_fingerprint, configure_biographies
 from .checks import cover_asset, record_chapter_visual_review
-from .config import load_config, write_config
+from .config import DEFAULT_SKILLS, load_config, write_config
 from .engine import _task_prompt, _validate_repair, draft_chapter_once, fix_next, inspect, run_next
 from .experience import capture_experiment
 from .gates import gate_status, set_gate_status, write_gate
@@ -25,6 +25,7 @@ from .models import BiographyConfig, ProjectStatus
 from .runner import ensure_generated_workspace_contract, recover_stale_runs, run_agent
 from .source_audit import source_fingerprint
 from .viewer import run_figure_workflow
+from .templates import ensure_book_template, registered_templates
 
 
 @dataclass
@@ -254,7 +255,7 @@ def advance_to_calibration(config, session: StudioSession) -> str:
                     continue
                 return status.stage
             return status.stage
-        if status.stage in {"style_calibration", "chapter_01_draft"}:
+        if status.stage in {"style_calibration", "chapter_01_draft", "chapter_01_quality"}:
             _log(config.root, f"studio: advancing {status.stage}")
             before = (status.stage, status.current_chapter, status.source)
             refreshed = run_next(config, roles=_role_for_stage(status.stage, config))
@@ -262,7 +263,35 @@ def advance_to_calibration(config, session: StudioSession) -> str:
             if after == before:
                 return status.stage
             continue
-        if status.stage == "serial_ready" or status.stage.startswith("chapter_"):
+        if status.stage == "serial_ready":
+            chapter = status.current_chapter
+            chapter_file = find_chapter(config.root, chapter) if chapter else None
+            first_chapter = find_chapter(config.root, "01")
+            if (
+                "01" not in config.calibration_chapters
+                and first_chapter is not None
+                and not is_placeholder(first_chapter)
+            ):
+                session.chapter01_approved = True
+                save_session(config.root, session)
+            if session.chapter01_approved and not session.review_chapter02:
+                before = (status.stage, status.current_chapter, status.source)
+                build_serial(config, session)
+                refreshed = inspect(config)
+                after = (refreshed.stage, refreshed.current_chapter, refreshed.source)
+                if after == before:
+                    return "ready"
+                continue
+            if chapter and is_placeholder(chapter_file):
+                _log(config.root, f"studio: advancing chapter_{chapter}_draft")
+                before = (status.stage, status.current_chapter, status.source)
+                refreshed = run_next(config, chapter=chapter, roles=_role_for_stage(f"chapter_{chapter}_draft", config))
+                after = (refreshed.stage, refreshed.current_chapter, refreshed.source)
+                if after == before:
+                    return status.stage
+                continue
+            return "ready"
+        if status.stage.startswith("chapter_"):
             return "ready"
         if status.stage in {"complete", "cover_review", "afterword", "qr_review", "consistency_review", "biography_review"}:
             return status.stage
@@ -288,9 +317,11 @@ def _advance_safely(config, session: StudioSession) -> str:
 
 
 def build_serial(config, session: StudioSession) -> None:
-    if not session.chapter01_approved:
+    if not session.chapter01_approved and "01" in config.calibration_chapters:
         _log(config.root, "Chapter 01 must be accepted before serial drafting.")
         return
+    if "01" not in config.calibration_chapters:
+        session.chapter01_approved = True
     normalize_blueprint_chapter_headings(config.root)
     chapter02 = find_chapter(config.root, "02")
     chapter02_exists = chapter02 is not None and not is_placeholder(chapter02)
@@ -673,6 +704,131 @@ def _read_biography_settings() -> BiographyConfig:
     """Use project-neutral defaults and let the model choose who merits a biography."""
     return BiographyConfig()
 
+
+def _read_project_template(current: str) -> str:
+    templates = registered_templates()
+    ids = sorted(templates)
+    if not ids:
+        raise ValueError("No registered book templates are available")
+    print("可用模板")
+    for index, template_id in enumerate(ids, start=1):
+        spec = templates[template_id]
+        marker = "（当前）" if template_id == current else ""
+        print(f"  {index}. {template_id} v{spec.version}{marker}")
+    default = current if current in templates else ids[0]
+    while True:
+        answer = input(f"选择模板编号或名称，回车保留 {default}: ").strip()
+        if not answer:
+            return default
+        if answer.isdigit() and 1 <= int(answer) <= len(ids):
+            return ids[int(answer) - 1]
+        if answer in templates:
+            return answer
+        print("模板选项无效，请输入上面列出的编号或名称。")
+
+
+def _read_project_features() -> set[str]:
+    choices = {
+        "s": ("stories", "故事和历史轶事", True),
+        "q": ("quotations", "有可靠出处的名言", True),
+        "w": ("web_artwork_search", "网络艺术品搜图", True),
+        "m": ("math_figures", "OpenTikZ 数学图示", True),
+        "g": ("decorative_images", "AI 装饰插图", False),
+        "b": ("biography", "结构化人物小传", False),
+        "c": ("cover", "封面设计", False),
+        "a": ("afterword", "末章与读者二维码", False),
+    }
+    print("可选制作项，输入字母或名称，逗号分隔。回车采用标注的默认值，输入 none 关闭全部。")
+    defaults: set[str] = set()
+    for key, (_, label, enabled_by_default) in choices.items():
+        state = "默认开启" if enabled_by_default else "默认关闭"
+        print(f"  [{key}] {label}（{state}）")
+        if enabled_by_default:
+            defaults.add(key)
+    valid = {key: key for key in choices}
+    valid.update({name.lower(): key for key, (name, _, _) in choices.items()})
+    while True:
+        answer = input("选择制作项 [sqwm]: ").strip().lower()
+        if not answer:
+            return defaults
+        if answer in {"none", "0", "无"}:
+            return set()
+        if answer in {"all", "全部"}:
+            return set(choices)
+        tokens = [token for token in re.split(r"[,，、\s]+", answer) if token]
+        selected: set[str] = set()
+        invalid: list[str] = []
+        for token in tokens:
+            if token in valid:
+                selected.add(valid[token])
+            elif len(token) > 1 and all(character in choices for character in token):
+                selected.update(token)
+            else:
+                invalid.append(token)
+        if not invalid:
+            return selected
+        print("无法识别的选项: " + ", ".join(invalid))
+
+
+def _read_project_yes_no(label: str, default: bool) -> bool:
+    suffix = "[Y/n]" if default else "[y/N]"
+    while True:
+        answer = input(f"{label} {suffix}: ").strip().lower()
+        if not answer:
+            return default
+        if answer in {"y", "yes", "是", "要"}:
+            return True
+        if answer in {"n", "no", "否", "不要"}:
+            return False
+        print("请输入 y 或 n。")
+
+
+def _configure_project_startup(config):
+    print("\n项目开工设置")
+    template = _read_project_template(config.template)
+    selected = _read_project_features()
+    first_review = _read_project_yes_no("第一章完成后暂停并人工确认？", True)
+    second_review = _read_project_yes_no("第二章完成后再暂停人工确认？", False)
+
+    modules = dict(config.modules)
+    modules.update({
+        "figures": "m" in selected,
+        "biography": "b" in selected,
+        "cover": "c" in selected,
+        "afterword": "a" in selected,
+        "qr": "a" in selected,
+    })
+    skills = dict(config.skills)
+    for capability, enabled in (
+        ("artwork_search", "w" in selected),
+        ("math_figures", "m" in selected),
+        ("decorative_images", "g" in selected),
+    ):
+        spec = skills.get(capability, DEFAULT_SKILLS[capability])
+        skills[capability] = replace(spec, enabled=enabled)
+    config = replace(
+        config,
+        template=template,
+        project_setup_complete=True,
+        editorial_features={
+            "stories": "s" in selected,
+            "quotations": "q" in selected,
+            "web_artwork_search": "w" in selected,
+        },
+        modules=modules,
+        skills=skills,
+        calibration_chapters=("01",) if first_review else (),
+        optional_review_chapters=("02",) if second_review else (),
+    )
+    write_config(config)
+    ensure_book_template(config.root, template)
+    print("\n开工设置已保存")
+    print(f"  模板：{template}")
+    print("  功能：" + (", ".join(key for key in ("s", "q", "w", "m", "g", "b", "c", "a") if key in selected) or "无额外功能"))
+    print(f"  第一章人工确认：{'开启' if first_review else '关闭'}")
+    print(f"  第二章人工确认：{'开启' if second_review else '关闭'}")
+    return config
+
 def _print_dashboard(config, session: StudioSession) -> None:
     status = inspect(config)
     blockers = [check for check in status.checks if check.status == "block"]
@@ -703,12 +859,13 @@ def _print_dashboard(config, session: StudioSession) -> None:
                 print(f"  - {relative}")
 
 
-def _print_menu(status: ProjectStatus, session: StudioSession) -> None:
+def _print_menu(status: ProjectStatus, session: StudioSession, allow_chapter02_review: bool = True) -> None:
     """Show only actions that make progress from the current decision point."""
     if status.stage == "chapter_01_review":
         print("\n[V] 查看第01章编译PDF   [R] 修订第01章")
         print("[1] 第01章满意：接受并自动写完后续章节")
-        print("[2] 第01章满意：接受并先审第02章")
+        if allow_chapter02_review:
+            print("[2] 第01章满意：接受并先审第02章")
         print("[Q] 保存并退出")
         return
     elif status.stage == "chapter_02_review":
@@ -834,9 +991,8 @@ def studio_loop(config, *, once: bool = False) -> int:
     if recovered:
         _log(config.root, f"Recovered {recovered} stale agent run record(s) as abandoned.")
     session = load_session(config.root)
-    base_calibration = config.calibration_chapters
-    config = _config_for_session(config, session, base_calibration)
     prompt_path = config.root / PROMPT_PATH
+    initialization_instruction = ""
     if not prompt_path.exists() and not once:
         print("No project initialization prompt exists yet.")
         print("请描述这本书：主题、读者、参考资料及其角色、风格、章节目标和其他约束。")
@@ -850,8 +1006,26 @@ def studio_loop(config, *, once: bool = False) -> int:
             if instruction.startswith("@"):
                 instruction = Path(instruction[1:]).expanduser().read_text(encoding="utf-8")
             if instruction:
-                configure_source_plan(config, instruction)
-            break
+                initialization_instruction = instruction
+                break
+            print("请提供书籍说明，或输入 @path/to/instruction.md。")
+    if not config.project_setup_complete:
+        if once:
+            print("Project setup is incomplete. Run interactive `mathbook studio` before advancing the book.")
+            return 1
+        config = _configure_project_startup(config)
+        session.review_chapter02 = "02" in config.optional_review_chapters
+        if initialization_instruction:
+            configure_source_plan(config, initialization_instruction)
+        elif prompt_path.exists() and not (config.root / "blueprint" / "source-plan.json").exists():
+            prompt_text = prompt_path.read_text(encoding="utf-8")
+            _, marker, saved_instruction = prompt_text.partition("## User Instruction\n\n")
+            if marker and saved_instruction.strip():
+                configure_source_plan(config, saved_instruction.strip())
+    elif initialization_instruction:
+        configure_source_plan(config, initialization_instruction)
+    base_calibration = config.calibration_chapters
+    config = _config_for_session(config, session, base_calibration)
     save_session(config.root, session)
     if once:
         _advance_safely(config, session)
@@ -862,10 +1036,12 @@ def studio_loop(config, *, once: bool = False) -> int:
     while True:
         status = inspect(config)
         _print_dashboard(config, session)
-        _print_menu(status, session)
+        _print_menu(status, session, "02" in config.optional_review_chapters)
         choice = input("选择: ").strip().lower()
         chapter01_route = None
-        if status.stage == "chapter_01_review" and choice in {"1", "2"}:
+        if status.stage == "chapter_01_review" and choice in {"1", "2"} and (
+            choice == "1" or "02" in config.optional_review_chapters
+        ):
             chapter01_route = choice == "2"
             choice = "1"
         if choice in {"q", "quit", "exit"}:

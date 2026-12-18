@@ -1,7 +1,7 @@
 {
   "name": "opentikz",
-  "version": "0.1.1",
-  "description": "Find, edit, and verify academic TikZ figures (icons, templates, examples) with the using-opentikz skill.",
+  "version": "0.2.0",
+  "description": "Create, refine, render, and quality-check clear, complex academic TikZ figures with the using-opentikz skill.",
   "author": { "name": "OpenTikZ contributors" },
   "homepage": "https://opentikz.org",
   "repository": "https://github.com/opentikz/opentikz",

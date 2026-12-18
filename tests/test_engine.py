@@ -49,6 +49,7 @@ from mathbook.studio import (
     _config_for_session,
     _approve_current_gate,
     _auto_accept_source_gate,
+    advance_to_calibration,
     _expand_selector,
     _print_menu,
     _planned_chapter_count,
@@ -176,6 +177,83 @@ class MathBookEngineTests(unittest.TestCase):
         self.assertEqual(config.template, "elegantbook")
         self.assertIn("elegantbook", registered_templates())
         self.assertEqual(book_template_check(repo, config.template).status, "pass")
+
+    def test_project_setup_wizard_saves_feature_and_review_choices(self) -> None:
+        base = self.temp_root()
+        source = base / "source.tex"
+        source.write_text("\\section{Source}\n", encoding="utf-8")
+        repo = base / "book"
+        args = Args()
+        args.source = source
+        args.repo = repo
+        args.title = "Kickoff Choices"
+        args.chapter_count = None
+        args.adopt = False
+        args.agent_command = ""
+        args.require_project_setup = True
+        command_init(args)
+        config = load_config(repo)
+        self.assertEqual(inspect(config).stage, "project_setup")
+
+        answers = ["A geometry book.", "", "s,q", "n", "n", "q"]
+        with patch("mathbook.studio.configure_source_plan") as source_plan, patch(
+            "builtins.input", side_effect=answers
+        ):
+            self.assertEqual(studio_loop(config, once=False), 0)
+        source_plan.assert_called_once()
+
+        saved = load_config(repo)
+        self.assertTrue(saved.project_setup_complete)
+        self.assertEqual(saved.template, "elegantbook")
+        self.assertEqual(saved.editorial_features, {
+            "stories": True,
+            "quotations": True,
+            "web_artwork_search": False,
+        })
+        self.assertFalse(saved.modules["figures"])
+        self.assertFalse(saved.skills["math_figures"].enabled)
+        self.assertFalse(saved.skills["artwork_search"].enabled)
+        self.assertEqual(saved.calibration_chapters, ())
+        self.assertEqual(saved.optional_review_chapters, ())
+
+    def test_unconfirmed_setup_blocks_noninteractive_work(self) -> None:
+        repo, config = self.init_project(".tex")
+        config = replace(config, project_setup_complete=False)
+        write_config(config)
+        self.assertEqual(inspect(config).stage, "project_setup")
+        self.assertEqual(run_next(config).stage, "project_setup")
+        with patch("builtins.input", side_effect=AssertionError("once mode must not prompt")):
+            self.assertEqual(studio_loop(config, once=True), 1)
+
+    def test_first_chapter_review_can_be_disabled(self) -> None:
+        repo, config = self.init_project(".tex")
+        config = replace(config, chapter_count=2, calibration_chapters=())
+        run_next(config)
+        self.assertEqual(inspect(config).stage, "source_review")
+        run_next(config)
+        self.approve(repo / "logs" / "human-gates" / "source.md", config.title, "source")
+        run_next(config)
+        self.approve(repo / "logs" / "human-gates" / "outline.md", config.title, "outline")
+        configured = replace(config, agent=AgentConfig(command="fake"))
+
+        def write_current_chapter(updated, status, roles, agent_command, instruction="") -> None:
+            self.write_chapter(repo, status.current_chapter)
+
+        session = StudioSession()
+        with patch("mathbook.engine._run_role_chain", side_effect=write_current_chapter), patch(
+            "mathbook.engine._compile_book"
+        ):
+            status = run_next(configured, chapter="01")
+            self.assertEqual(status.stage, "serial_ready")
+            self.assertEqual(status.current_chapter, "02")
+            self.assertFalse((repo / "logs" / "human-gates" / "first-chapter-01.md").exists())
+
+            final_stage = advance_to_calibration(configured, session)
+
+        self.assertTrue(session.chapter01_approved)
+        self.assertFalse(is_placeholder(find_chapter(repo, "02")))
+        self.assertFalse((repo / "logs" / "human-gates" / "first-chapter-01.md").exists())
+        self.assertNotEqual(final_stage, "chapter_01_review")
 
     def test_init_never_creates_git_metadata_in_the_experiment(self) -> None:
         repo, _ = self.init_project(".tex")
@@ -877,7 +955,7 @@ class MathBookEngineTests(unittest.TestCase):
         self.assertIn("Use triangles", prompt)
         self.assertNotIn("SENTINEL-UNRELATED-CONTEXT", prompt)
 
-    def test_chapter_prompt_includes_style_and_model_owned_reader_experience(self) -> None:
+    def test_chapter_prompt_includes_style_and_project_start_choices(self) -> None:
         repo, config = self.init_project(".tex")
         style = repo / "blueprint" / "style-reference.md"
         style.write_text("# Style Constitution\n\n- Use concrete imagery.\n", encoding="utf-8")
@@ -891,11 +969,36 @@ class MathBookEngineTests(unittest.TestCase):
         self.assertIn("## blueprint/style-reference.md", prompt)
         self.assertIn("Use concrete imagery", prompt)
         self.assertIn("Opening quotation", prompt)
-        self.assertIn("model-owned editorial choices", prompt)
-        self.assertIn("no quota", prompt)
+        self.assertIn("project-start feature choices", prompt)
+        self.assertIn("Use these choices consistently. Do not add a disabled feature.", prompt)
+        self.assertIn("Enabled expressive devices should receive a meaningful place", prompt)
         self.assertIn("quotation exact and verifiable", prompt)
-        self.assertIn("search the provided source assets", prompt)
+        self.assertIn("Search permitted web image-search tools", prompt)
         self.assertIn("clear reuse rights", prompt)
+
+    def test_project_start_choices_disable_features_in_prompts(self) -> None:
+        repo, config = self.init_project(".tex")
+        skills = dict(config.skills)
+        skills["artwork_search"] = replace(skills["artwork_search"], enabled=False)
+        skills["math_figures"] = replace(skills["math_figures"], enabled=False)
+        configured = replace(
+            config,
+            editorial_features={"stories": False, "quotations": False, "web_artwork_search": False},
+            modules={**config.modules, "figures": False},
+            skills=skills,
+        )
+        status = ProjectStatus("outline_review", "prepare outline", ())
+        prompt = _task_prompt(configured, status)
+        self.assertIn("Stories and sourced historical anecdotes disabled", prompt)
+        self.assertIn("Exact, attributed quotations disabled", prompt)
+        self.assertIn("Web artwork search disabled", prompt)
+        self.assertIn("Mathematical figures and OpenTikZ disabled", prompt)
+        self.assertIn("Mathematical figure production is disabled", prompt)
+        self.assertIn("at least one appropriate chapter", prompt)
+
+        role_prompt = _role_prompt(configured, status, "figure-planner")
+        self.assertIn("Web artwork search is disabled", role_prompt)
+        self.assertNotIn("mathbook.artwork_search --query", role_prompt)
 
     def test_studio_uses_configured_quality_role_chains(self) -> None:
         _, config = self.init_project(".tex")
@@ -1052,6 +1155,9 @@ class MathBookEngineTests(unittest.TestCase):
         self.assertEqual(status.stage, "figure_authoring")
         self.assertIn("Authoring contract:", prompt)
         self.assertIn("Draw exactly one relation.", prompt)
+        self.assertIn("render a preview, inspect it visually", prompt)
+        self.assertIn("Do not stop at a successful compile", prompt)
+        self.assertNotIn("Do not render or inspect a PNG", prompt)
         self.assertNotIn("SENTINEL-LARGE-BLUEPRINT", prompt)
         self.assertLess(len(prompt), 20000)
 
@@ -1155,7 +1261,14 @@ class MathBookEngineTests(unittest.TestCase):
         self.assertEqual(entries["ocr_repair"].executor, "tool-agent")
         self.assertEqual(entries["kb"].executor, "internal")
         self.assertEqual(entries["style"].version, "1.0.0")
-        self.assertEqual(entries["math_figures"].version, "0.1.1")
+        self.assertEqual(entries["math_figures"].version, "0.2.0")
+        opentikz_root = entries["math_figures"].resource.parent.parent.parent
+        self.assertTrue((opentikz_root / "docs" / "DESIGN_GUIDE.md").exists())
+        self.assertTrue((opentikz_root / "reference" / "layout" / "layout.md").exists())
+        self.assertTrue((opentikz_root / "tools" / "render_preview.py").exists())
+        self.assertFalse((opentikz_root / "catalog.json").exists())
+        self.assertFalse((opentikz_root / "icons").exists())
+        self.assertFalse((opentikz_root / "templates").exists())
 
     def test_skills_command_reports_manifests_and_executors(self) -> None:
         repo, _ = self.init_project(".tex")

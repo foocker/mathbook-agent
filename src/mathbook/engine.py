@@ -14,7 +14,7 @@ from pathlib import Path
 from .artifacts import chapter_fingerprint, find_chapter, is_placeholder, normalize_blueprint_chapter_headings, outline_fingerprint, planned_chapter_count
 from .biographies import biography_fingerprint, biography_prompt_settings, biography_stage
 from .checks import book_template_check, cover_asset, kb_integrity_check, repair_integrity_check, style_contract_check, tex_lint_check
-from .config import load_config
+from .config import DEFAULT_SKILLS, load_config
 from .gates import gate_status, set_gate_status, write_gate
 from .experience import relevant_experience
 from .issues import annotate_issue_resolution, load_issue_registry, parse_problem_inbox, write_issue_registry
@@ -254,6 +254,14 @@ def _figure_request_stage(config: ProjectConfig) -> tuple[str, list[Path]]:
 def inspect(config: ProjectConfig) -> ProjectStatus:
     root = config.root
     checks: list[Check] = _skill_checks(config)
+    if not config.project_setup_complete:
+        checks.append(Check("project_setup", "block", "confirm the project features in interactive Studio before running any content stage"))
+        return ProjectStatus(
+            "project_setup",
+            "review the template, creative features, and chapter review gates in Studio",
+            tuple(checks),
+            source=config.source_path,
+        )
     if config.modules.get("book_template", True):
         template_check = book_template_check(root, config.template)
         checks.append(template_check)
@@ -321,7 +329,7 @@ def inspect(config: ProjectConfig) -> ProjectStatus:
     if outline_status != "approved":
         return ProjectStatus("outline_review", "prepare/review outline", tuple(checks), source=config.source_path)
 
-    figure_stage, pending_figures = _figure_request_stage(config)
+    figure_stage, pending_figures = _figure_request_stage(config) if config.modules.get("figures", True) else ("", [])
     if pending_figures:
         if _figure_request_mode(pending_figures[0]) == "redraw":
             checks.extend(_required_skill_checks(config, "math_figures"))
@@ -335,19 +343,40 @@ def inspect(config: ProjectConfig) -> ProjectStatus:
         checks.append(Check("image_requests", "block", f"{len(pending_images)} enabled B-track image request(s) are pending"))
         return ProjectStatus("decorative_image", "generate the next decorative raster image", tuple(checks), source=config.source_path)
 
-    for chapter in config.calibration_chapters:
-        chapter_file = find_chapter(root, chapter)
-        if is_placeholder(chapter_file):
-            checks.extend(enabled_checks(config, chapter))
-            return ProjectStatus(f"chapter_{chapter}_draft", f"draft Chapter {chapter}", tuple(checks), current_chapter=chapter, source=config.source_path)
-        phase = "first-chapter" if chapter == "01" else "chapter"
-        gate = root / "logs" / "human-gates" / f"{phase}-{chapter}.md"
-        status = gate_status(gate, chapter_fingerprint(root, chapter))
-        chapter_checks = enabled_checks(config, chapter)
-        checks.extend(chapter_checks)
-        checks.append(Check(f"chapter_{chapter}_gate", "pass" if status == "approved" else "block", status))
-        if status != "approved" or any(check.status == "block" for check in chapter_checks):
-            return ProjectStatus(f"chapter_{chapter}_review", f"review Chapter {chapter}", tuple(checks), current_chapter=chapter, source=config.source_path)
+    if "01" not in config.calibration_chapters:
+        chapter01 = find_chapter(root, "01")
+        if chapter01 and not is_placeholder(chapter01):
+            chapter_checks = enabled_checks(config, "01")
+            checks.extend(chapter_checks)
+            if any(check.status == "block" for check in chapter_checks):
+                return ProjectStatus(
+                    "chapter_01_quality",
+                    "resolve Chapter 01 quality blockers without a human approval gate",
+                    tuple(checks),
+                    current_chapter="01",
+                    source=config.source_path,
+                )
+
+    calibration = {int(value) for value in config.calibration_chapters}
+    if calibration:
+        for number in range(1, max(calibration) + 1):
+            chapter = f"{number:02d}"
+            chapter_file = find_chapter(root, chapter)
+            if number not in calibration:
+                if is_placeholder(chapter_file):
+                    return ProjectStatus("serial_ready", f"draft Chapter {chapter}", tuple(checks), current_chapter=chapter, source=config.source_path)
+                continue
+            if is_placeholder(chapter_file):
+                checks.extend(enabled_checks(config, chapter))
+                return ProjectStatus(f"chapter_{chapter}_draft", f"draft Chapter {chapter}", tuple(checks), current_chapter=chapter, source=config.source_path)
+            phase = "first-chapter" if chapter == "01" else "chapter"
+            gate = root / "logs" / "human-gates" / f"{phase}-{chapter}.md"
+            status = gate_status(gate, chapter_fingerprint(root, chapter))
+            chapter_checks = enabled_checks(config, chapter)
+            checks.extend(chapter_checks)
+            checks.append(Check(f"chapter_{chapter}_gate", "pass" if status == "approved" else "block", status))
+            if status != "approved" or any(check.status == "block" for check in chapter_checks):
+                return ProjectStatus(f"chapter_{chapter}_review", f"review Chapter {chapter}", tuple(checks), current_chapter=chapter, source=config.source_path)
 
     next_chapter = _next_serial_chapter(config)
     final_chapter_count = planned_chapter_count(root, config.chapter_count)
@@ -684,6 +713,23 @@ def _chapter_blueprint_context(root: Path, chapter: str) -> list[Path | tuple[st
 def _task_prompt(config: ProjectConfig, status: ProjectStatus, instruction: str = "") -> str:
     root = config.root
     chapter = status.current_chapter
+    editorial = config.editorial_features
+    stories_enabled = editorial.get("stories", True)
+    quotations_enabled = editorial.get("quotations", True)
+    artwork_search_enabled = editorial.get("web_artwork_search", True)
+    figures_enabled = config.modules.get("figures", True)
+    art_spec = (config.skills or {}).get("decorative_images", DEFAULT_SKILLS["decorative_images"])
+    generated_images_enabled = art_spec.enabled
+    artwork_spec = (config.skills or {}).get("artwork_search", DEFAULT_SKILLS["artwork_search"])
+    artwork_available = SkillRegistry(config).availability(config, "artwork_search")
+    if not artwork_spec.enabled:
+        artwork_search_enabled = False
+    if artwork_search_enabled and artwork_available.available:
+        artwork_policy = "Search permitted web image-search tools for suitable artwork before using generated decorative imagery."
+    elif artwork_search_enabled:
+        artwork_policy = f"Web artwork search was selected but is currently unavailable ({artwork_available.message}). Do not claim that a search was completed."
+    else:
+        artwork_policy = "Web artwork search is disabled. Use only provided source assets for artistic images."
     parts = [
         "# MathBook Task",
         "",
@@ -695,9 +741,12 @@ def _task_prompt(config: ProjectConfig, status: ProjectStatus, instruction: str 
         f"- Keep the root TeX product on the registered {config.template} template; do not replace its class or preamble wiring.",
         "- Do not invent unsupported mathematical or historical claims.",
         "- Update claims/NN.json for factual and mathematical claims.",
-        "- For each A-track figure, choose source-reuse, annotated-source, or redraw. For artistic or atmospheric imagery, search the provided sources and available web/image-search tools first. Prefer visually strong, high-resolution artworks or archival images from reliable institutions with public-domain or clearly reusable rights. Generate or redraw only when search finds no suitable, usable image, or when precise mathematical structure is needed.",
-        "- For every externally sourced image, record the creator, title, date when available, institution or collection, direct source URL, license or public-domain evidence, access date, and the exact local asset used. Do not reproduce an image whose reuse rights are unclear. Captions should connect the artwork to the chapter without overstating its meaning.",
-        "- Keep every figure asset hash-reviewed and record source provenance. TikZ fragments additionally require standalone compilation.",
+        ("- For each A-track figure, choose source-reuse, annotated-source, or redraw. Use editable OpenTikZ diagrams for precise mathematical structure when appropriate."
+         if figures_enabled else "- Mathematical figure production is disabled for this project. Do not create new figure requests or diagram assets."),
+        f"- {artwork_policy} Prefer visually strong, high-resolution artworks or archival images from reliable institutions with clear reuse rights. Generated imagery is a fallback only when enabled and no suitable reusable artwork exists.",
+        "- For every externally sourced image, record its creator, title, date when available, institution or collection, direct source URL, license evidence, access date, and exact local asset. Do not reproduce images with unclear rights.",
+        ("- Keep every figure asset hash-reviewed and record provenance. TikZ fragments additionally require standalone compilation."
+         if figures_enabled else "- Do not create new figure assets while mathematical figure production is disabled."),
         "- Preserve serial continuity and the product's own blueprint.",
         "- Follow source roles and constraints from the project initialization prompt; do not invent a universal source policy.",
         "- Treat the active project's problems.md and current deterministic checks as authoritative. Historical repair experience is advisory and may only be applied after the same symptom is verified in the current artifact.",
@@ -705,11 +754,26 @@ def _task_prompt(config: ProjectConfig, status: ProjectStatus, instruction: str 
         "- Write chapter prose directly in TeX, keep one chapter per file, and wire it into book.tex.",
         "- Do not introduce topic-specific structure that is absent from the product repository.",
     ]
+    feature_lines = [
+        f"- Stories and sourced historical anecdotes {'enabled' if stories_enabled else 'disabled'}.",
+        f"- Exact, attributed quotations {'enabled' if quotations_enabled else 'disabled'}.",
+        f"- Web artwork search {'enabled' if artwork_search_enabled else 'disabled'}.",
+        f"- Mathematical figures and OpenTikZ {'enabled' if figures_enabled else 'disabled'}.",
+        f"- AI-generated decorative images {'enabled' if generated_images_enabled else 'disabled'}.",
+        f"- Structured biography inserts {'enabled' if config.modules.get('biography', False) else 'disabled'}.",
+        f"- Book cover workflow {'enabled' if config.modules.get('cover', False) else 'disabled'}.",
+        f"- Afterword and reader QR workflow {'enabled' if config.modules.get('afterword', False) and config.modules.get('qr', False) else 'disabled'}.",
+        f"- Chapter 01 human review {'required' if '01' in config.calibration_chapters else 'skipped by user choice'}.",
+        f"- Chapter 02 human review {'available' if '02' in config.optional_review_chapters else 'not selected'}.",
+    ]
+    parts.extend(["", "## Project-start choices", f"Book template: {config.template}.", *feature_lines])
+    parts.append("Use these choices consistently. Do not add a disabled feature. Enabled expressive devices should receive a meaningful place in the reader-experience plan when the sources and subject support them. Never fabricate material to satisfy a selection.")
     stage_contracts = {
         "source_integrity": "Repair only the deterministic corruption markers reported for canonical/native text. For a native source with a companion PDF, recover missing notation from targeted PDF passages. Preserve anchors and image references; do not advance while unresolved question-mark runs, replacement characters, FIXME-OCR markers, or missing images remain.",
         "kb_integrity": "Rebuild or repair indexes for exactly the sources whose source plan sets include_in_kb=true. Use repaired/canonical text, never raw OCR; style routing is independent.",
         "source_review": "Use logs/source-audit.json as the authoritative deterministic evidence. Rewrite only logs/human-gates/source.md as a concise review of text integrity, KB provenance, source roles, missing material, and rights/attribution boundaries. Leave Status pending when no blocker is found, or revise/rejected when action is required.",
         "outline_review": "Build or revise the complete Stage 1 route and review packet. In blueprint/stage1-blueprint.md every chapter heading must use exactly `### NN. Title`, with two-digit contiguous numbering starting at `01` (for example `### 01. From arrows`). Do not use `### Chapter 1`, `### \u7b2c 1 \u7ae0`, tables, or any other chapter-heading syntax. The `Status:` line in logs/human-gates/outline.md is immutable agent input: never add, remove, or change it. In particular, preserve an `approved` value that appears while the role is running because it is a concurrent human decision.",
+        "chapter_01_quality": "Repair only the reported deterministic Chapter 01 blockers. Preserve supported content, claims, and figures. This is an automated quality repair stage and does not require human approval.",
         "consistency_review": "Audit the complete book for notation, terminology, cross-references, chapter continuity, duplicated labels, and structural wiring. Make focused corrections without changing the book's scope.",
         "biography_plan": "Read the bundled biography skill and create only blueprint/biography-plan.json. Plan the complete unique person set across the whole book before editing any chapter. Reconcile existing biography blocks, choose only chapter-relevant people, and cite factual sources.",
         "biography_insert": "Read the bundled biography skill and apply the already-valid whole-book plan. Insert each person exactly once using the project's configured format, add stable markers, and write a current plan-hash-bound logs/biography-ledger.json. Do not change the selected people while inserting.",
@@ -726,7 +790,7 @@ def _task_prompt(config: ProjectConfig, status: ProjectStatus, instruction: str 
             "",
             "## Reader experience decisions",
             "",
-            "Complete `blueprint/reader-experience-plan.md` for every planned chapter. This is an editorial decision record, not a menu for the human to configure. For each chapter, freely choose useful devices such as an opening quotation, a sourced human story, an artistic illustration, a precise mathematical figure, a compact knowledge card, or a puzzle/activity. Record the intended reader purpose, placement, and any sourcing or answer-validation need. Write `none` with a short reason when an added device would distract or add no value. Do not impose quotas or repeat one device mechanically across chapters.",
+            "Complete `blueprint/reader-experience-plan.md` for every planned chapter. For each enabled feature, name at least one appropriate chapter and record its reader purpose, placement, and sourcing needs. If none of the chapters can use an enabled feature responsibly, write `none` and explain why. Mark disabled features as disabled. Do not fabricate material, impose per-chapter quotas, or repeat one device mechanically.",
             "",
             "Use the plan to give each chapter a purposeful reader experience while preserving the book's argument, source boundaries, and evolving narrative arc.",
         ])
@@ -735,9 +799,8 @@ def _task_prompt(config: ProjectConfig, status: ProjectStatus, instruction: str 
             "",
             "## Editorial craft and voice",
             "",
-            "Treat expressive devices as model-owned editorial choices. Use a quotation, literary or mathematical vignette, sourced biographical passage, artistic illustration, knowledge card, puzzle, or interactive activity only when it meaningfully advances the reader contract and chapter purpose. There is no quota and no requirement to include every device.",
-            "When selecting an artistic illustration, search the provided source assets and available image-search tools first. Favor artwork and archival material with strong artistic quality, direct thematic relevance, sufficient reproduction resolution, reliable institutional provenance, and clear reuse rights. Record full attribution and rights evidence. Use generated imagery only when no suitable, reusable search result exists.",
-            "Keep every quotation exact and verifiable, with reliable attribution and a source. If its wording or attribution cannot be verified, paraphrase with a citation or omit it. Keep factual and historical details traceable.",
+            "Use editorial judgment for placement and style within the user's project-start feature choices. Preserve the reader contract and chapter purpose, and avoid repetitive devices.",
+            "Keep every selected quotation exact and verifiable, with reliable attribution and a source. If its wording or attribution cannot be verified, paraphrase with a citation or omit it. Keep factual and historical details traceable.",
             "Give every illustration or activity a clear reader purpose. Separate artistic imagery from precise mathematical diagrams. Make puzzles and games solvable, state their rules, and provide an answer or explanation in an appropriate location. Keep knowledge cards concise and connected to the chapter argument.",
             "Preserve a distinctive authorial voice. Apply the project style constitution and representative samples where present, while varying chapter openings and expressive devices to fit the actual content.",
         ])
@@ -800,9 +863,10 @@ def _task_prompt(config: ProjectConfig, status: ProjectStatus, instruction: str 
                     "",
                     "Authoring contract:",
                     f"- Author exactly `{figure_output}` and its standalone wrapper.",
-                    "- Run one standalone XeLaTeX compile as a syntax/layout sanity check.",
-                    "- Do not render or inspect a PNG, do not write logs/figure-reviews.json, and do not update claims in this stage.",
-                    "- Do not inspect or author any other pending figure request; stop after this figure compiles.",
+                    "- Plan the visual hierarchy, layout, labels, and color roles before drawing. Keep the mathematical meaning exact.",
+                    "- Compile the standalone wrapper, render a preview, inspect it visually, and fix clipping, collisions, unreadable labels, weak contrast, or unbalanced spacing before stopping.",
+                    "- Do not stop at a successful compile. Re-render after corrections until the preview is ready. Use a temporary preview path and do not write logs/figure-reviews.json or update claims in this stage.",
+                    "- Do not inspect or author any other pending figure request. Stop after this figure is visually checked.",
                 ])
             else:
                 parts.extend([
@@ -981,7 +1045,7 @@ def _role_prompt(config: ProjectConfig, status: ProjectStatus, role: str, instru
         "claim-reviewer": "Audit every mathematical/factual claim against local KB units; repair traceability without polishing style.",
         "pedagogy-critic": "Repair the reader path, motivation, examples, formal detail, practice material, and chapter bridge wherever the project reader contract calls for them.",
         "style-editor": "Apply the project style constitution and its representative samples. Audit applicable rules point by point, correct specific mismatches without flattening the author's voice, and preserve mathematical content and source meaning.",
-        "figure-planner": "Identify useful A-track figures and choose source-reuse, annotated-source, or redraw for each. For artistic imagery, search provided assets and available web/image-search tools first. Favor high-quality, thematically relevant artworks from reliable institutions with clearly reusable rights, and record creator, title, date, collection, direct URL, license evidence, access date, and exact local asset. Do not use uncertain-rights images. Reserve generation for cases where no suitable reusable result exists, and use editable redraws for precise mathematical structure.",
+        "figure-planner": "Identify useful figures under the project's selected figure and artwork-search settings. Choose source-reuse, annotated-source, or redraw only when figure production is enabled. Record rights, provenance, and the exact local asset for external images. Do not use uncertain-rights images. Use editable redraws for precise mathematical structure.",
         "source-reviewer": "Review the bounded deterministic source-audit summary, source roles, gaps, and rights boundaries; do not repeat inventory work or scan source/media trees.",
         "afterword-writer": "Write or revise the optional afterword from complete chapter TeX bodies in the scoped workspace. Do not enumerate or read source books, KB/OCR outputs, or image directories; preserve explicitly protected follow-up copy.",
         "cover-designer": "Design and implement an editable cover according to the project cover brief and registered template, with no fake mathematics.",
@@ -991,15 +1055,23 @@ def _role_prompt(config: ProjectConfig, status: ProjectStatus, role: str, instru
     role_instruction = contracts.get(role, f"Execute the {role} responsibility for this stage.")
     combined = f"Role: {role}\nRole contract: {role_instruction}"
     if role == "figure-planner":
-        artwork_search = SkillRegistry(config).action(config, "artwork_search", "figure planning")
-        combined += (
-            "\n\nArtwork search adapter:\n"
-            f"{artwork_search.instructions}\n"
-            f"Read and follow: {artwork_search.resource.as_posix() if artwork_search.resource else '(unavailable)'}\n"
-            "Search with `& $env:MATHBOOK_PYTHON -m mathbook.artwork_search --query \"<focused topic and visual subject>\" --limit 12 --min-width 1400 --save-results .mathbook/artwork-search/<descriptive-name>.json --json`. Compare titles, creators, dates, descriptions, dimensions, collection credits, and license status before choosing a result. "
-            "Download only a selected high-resolution result marked reusable with `& $env:MATHBOOK_PYTHON -m mathbook.artwork_search --results-file .mathbook/artwork-search/<descriptive-name>.json --download-result <one-based result number> --output images/artwork/<descriptive-name>.jpg --json`. This uses the exact saved result set and writes a sidecar attribution record. "
-            "Save the search query, selected record, rights evidence, and exact local asset with the figure provenance. If search is unavailable or yields no suitable work, state that clearly before proposing an original image."
-        )
+        editorial = config.editorial_features
+        search_enabled = editorial.get("web_artwork_search", True)
+        artwork_search = SkillRegistry(config).availability(config, "artwork_search")
+        if search_enabled and artwork_search.available:
+            action = SkillRegistry(config).action(config, "artwork_search", "figure planning")
+            combined += (
+                "\n\nArtwork search is enabled. Search the provided source assets and this adapter before selecting decorative art.\n"
+                f"{action.instructions}\n"
+                f"Read and follow: {action.resource.as_posix() if action.resource else '(unavailable)'}\n"
+                "Search with `& $env:MATHBOOK_PYTHON -m mathbook.artwork_search --query \"<focused topic and visual subject>\" --limit 12 --min-width 1400 --save-results .mathbook/artwork-search/<descriptive-name>.json --json`. Compare titles, creators, dates, descriptions, dimensions, collection credits, and license status before choosing a result. "
+                "Download only a selected high-resolution result marked reusable with `& $env:MATHBOOK_PYTHON -m mathbook.artwork_search --results-file .mathbook/artwork-search/<descriptive-name>.json --download-result <one-based result number> --output images/artwork/<descriptive-name>.jpg --json`. This uses the exact saved result set and writes a sidecar attribution record. "
+                "Save the query, selected record, rights evidence, and local asset with the figure provenance."
+            )
+        elif search_enabled:
+            combined += f"\n\nWeb artwork search was selected but is unavailable: {artwork_search.message}. Do not claim it was performed."
+        else:
+            combined += "\n\nWeb artwork search is disabled. Use only provided source assets for artistic imagery. Do not invoke the search tool."
     if instruction:
         combined += f"\n\nAdditional human instruction:\n{instruction}"
     return _task_prompt(config, status, combined)
@@ -1013,6 +1085,8 @@ def _run_role_chain(
     instruction: str = "",
 ) -> None:
     for role in roles:
+        if role == "figure-planner" and not config.modules.get("figures", True):
+            continue
         run_agent(config, _role_prompt(config, status, role, instruction), f"{status.stage}-{role}", agent_command)
 
 
@@ -1033,6 +1107,8 @@ def run_next(
 ) -> ProjectStatus:
     status = inspect(config)
     root = config.root
+    if status.stage == "project_setup":
+        return status
     if force_stage:
         actions = {
             "cover_authoring": "author the standalone cover",
@@ -1144,6 +1220,14 @@ def run_next(
         if status.stage in {"consistency_review", "biography_insert", "afterword", "qr_review", "cover_authoring", "cover_review"}:
             _compile_book(config, status.stage)
         return inspect(config)
+    if status.stage == "chapter_01_quality":
+        effective_command = agent_command or config.agent.command
+        if not effective_command:
+            _write_skill_task(config, status, instruction)
+            return inspect(config)
+        _run_role_chain(config, status, roles or config.chapter_roles, effective_command, instruction)
+        _compile_book(config, status.stage)
+        return inspect(config)
     if status.stage in {"style_calibration", "figure_authoring", "figure_review", "decorative_image"}:
         if not (agent_command or config.agent.command):
             _write_skill_task(config, status, instruction)
@@ -1175,7 +1259,7 @@ def run_next(
         prompt = _task_prompt(config, status, instruction)
         run_agent(config, prompt, status.stage, agent_command)
     refreshed = inspect(config)
-    if status.current_chapter and not is_placeholder(find_chapter(root, status.current_chapter)):
+    if status.current_chapter in config.calibration_chapters and not is_placeholder(find_chapter(root, status.current_chapter)):
         quality_blocks = [
             check for check in refreshed.checks
             if check.status == "block" and check.name != f"chapter_{status.current_chapter}_gate"
@@ -1199,6 +1283,8 @@ def draft_chapter_once(
     """Draft one explicit chapter without treating earlier pending chapter gates as approval."""
     target = chapter.zfill(2)
     baseline = inspect(config)
+    if baseline.stage == "project_setup":
+        raise ValueError("Complete interactive project setup in Studio before drafting chapters")
     required_gates = {check.name: check.status for check in baseline.checks}
     if required_gates.get("source_gate") != "pass" or required_gates.get("outline_gate") != "pass":
         raise ValueError("source and outline gates must be approved before batch chapter drafting")

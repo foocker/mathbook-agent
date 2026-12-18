@@ -9,6 +9,12 @@ from .models import AgentConfig, BiographyConfig, ExperienceConfig, PageBudgetCo
 
 CONFIG_NAME = "book.toml"
 
+DEFAULT_EDITORIAL_FEATURES: dict[str, bool] = {
+    "stories": True,
+    "quotations": True,
+    "web_artwork_search": True,
+}
+
 
 DEFAULT_SKILLS: dict[str, SkillConfig] = {
     "ocr_extract": SkillConfig(adapter="bundled", tool="tools/ppocrvl1.6_api.py", required=True),
@@ -64,6 +70,10 @@ def write_config(config: ProjectConfig) -> Path:
     consistency_roles = ", ".join(_quote(value) for value in config.consistency_roles)
     biography_roles = ", ".join(_quote(value) for value in config.biography_roles)
     biographies = config.biographies
+    editorial_features = config.editorial_features or DEFAULT_EDITORIAL_FEATURES
+    editorial_lines = "\n".join(
+        f"{key} = {'true' if value else 'false'}" for key, value in sorted(editorial_features.items())
+    )
     skills = dict(DEFAULT_SKILLS)
     skills.update(config.skills)
     skill_blocks: list[str] = []
@@ -101,6 +111,12 @@ afterword_roles = [{afterword_roles}]
 cover_roles = [{cover_roles}]
 consistency_roles = [{consistency_roles}]
 biography_roles = [{biography_roles}]
+
+[project_setup]
+confirmed = {'true' if config.project_setup_complete else 'false'}
+
+[editorial]
+{editorial_lines}
 
 [skill_runtime]
 workspace_root = {_quote(workspace_root)}
@@ -142,6 +158,8 @@ human_review = {'true' if biographies.human_review else 'false'}
 
 def _from_toml(root: Path, payload: dict) -> ProjectConfig:
     workflow = payload.get("workflow", {})
+    project_setup = payload.get("project_setup", {})
+    editorial = payload.get("editorial", {})
     modules = payload.get("modules", {})
     raw_skills = payload.get("skills", {})
     skills = dict(DEFAULT_SKILLS)
@@ -189,6 +207,15 @@ def _from_toml(root: Path, payload: dict) -> ProjectConfig:
         root=root,
         title=str(payload.get("title", root.name)),
         template=str(payload.get("template", "elegantbook")),
+        project_setup_complete=_require_bool(project_setup.get("confirmed", True), "project_setup.confirmed"),
+        editorial_features={
+            key: _require_bool(editorial.get(key, default), f"editorial.{key}")
+            for key, default in DEFAULT_EDITORIAL_FEATURES.items()
+        } | {
+            str(key): _require_bool(value, f"editorial.{key}")
+            for key, value in editorial.items()
+            if key not in DEFAULT_EDITORIAL_FEATURES
+        },
         source_path=str(payload.get("source_path", "")),
         source_kind=str(payload.get("source_kind", "unknown")),
         source_paths=tuple(str(value) for value in payload.get("source_paths", []) if str(value)) or ((str(payload.get("source_path", "")),) if payload.get("source_path") else ()),

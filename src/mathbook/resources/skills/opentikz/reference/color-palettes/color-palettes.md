@@ -1,7 +1,7 @@
 # Skill: OpenTikZ color palette
 
-The single source of truth for colors in OpenTikZ. **All icons, templates, and
-examples reference these named colors — never hard-code a hex value inline.**
+The single source of truth for colors in OpenTikZ. **Use these named colors in
+TikZ figures and never hard-code a hex value inline.**
 
 Because every `.tex` must compile **standalone**, colors cannot be `\input` from
 a shared file at build time. Instead, each content file **mirrors the palette
@@ -62,7 +62,7 @@ look washed-out grey, which is the usual "the dark palette looks broken" mistake
 
 ## How to apply
 
-- **New content**: paste the light block into the preamble; reference colors by
+- **New figures**: paste the light block into the preamble; reference colors by
   name only (`fill=otteal!15`, `draw=otblue!75!black`, `text=otgray`).
 - **Recolor a figure** (e.g. "make it teal"): change color *names* in the body
   (`otblue` → `otteal`); do not touch the `\definecolor` block and never

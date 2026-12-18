@@ -53,6 +53,14 @@ TeX, and Markdown sources. The experiment directory is created automatically
 from the title. Studio opens the most recently used experiment when `--repo`
 is omitted.
 
+On a new project, Studio asks for the book brief and then confirms the template,
+optional editorial features, figure and image tools, and whether to pause for
+human review after Chapters 01 and 02. The defaults enable stories, sourced
+quotations, web artwork search, OpenTikZ figures, and the Chapter 01 review.
+Other workflows stay off until selected. The choices are saved in `book.toml`
+and guide both the outline plan and later drafting. Non-interactive runs pause
+until this initial setup is complete.
+
 Use `--additional-source` during initialization, or Studio `[N]`, to add more
 PDF, TeX, or Markdown references. Native-source `images/`, `imgs/`, and
 `figures/` directories are copied with their relative paths intact.
@@ -74,7 +82,8 @@ The default route is:
 1. Describe the reader, book goal, source roles, style, and constraints.
 2. Extract PDFs, repair only low-quality OCR, and build source-anchored KBs.
 3. Review the generated source audit and approve the outline.
-4. Draft and approve Chapter 01; Chapter 02 review is optional.
+4. Draft the configured calibration chapters, pausing for human review only
+   where selected during project setup.
 5. Generate later chapters automatically.
 6. Repair, expand, inspect figures, add biographies, create the cover and write
    the afterword from the same terminal session.
@@ -123,14 +132,13 @@ book.
 - MathBook is topic-agnostic. Source ratios, chapter mappings, page ranges,
   reader level, and editorial policy come from the project's initialization
   prompt.
-- Chapter 01 requires human approval by default; Chapter 02 is optional; later
-  chapters run automatically.
-- Models plan and select useful expressive devices per chapter. Quotations,
-  stories, illustrations, knowledge cards, and activities are options guided by
-  reader value, not human toggles or quota items.
-- Artistic illustrations are search-first. Prefer high-quality artwork or
-  archival images with clear reuse rights and recorded attribution. Generated
-  imagery is a fallback when no suitable reusable work is available.
+- Project setup records which editorial devices, image tools, book template,
+  and chapter review gates are enabled. Models choose suitable placement and
+  sourcing for enabled devices without imposing per-chapter quotas.
+- When web artwork search is enabled, prefer high-quality artwork or archival
+  images with clear reuse rights and recorded attribution. Generated imagery is
+  a fallback when no suitable reusable work is available and image generation
+  is enabled.
 - `mathbook.artwork_search` searches Wikimedia Commons and can download a
   selected reusable, high-resolution result with an attribution sidecar.
 - PDFs pass through OCR and a quality gate. Clean OCR becomes canonical
@@ -139,9 +147,9 @@ book.
   companion and skips OCR, repair, and duplicate KB construction.
 - Mathematical figures use the bundled OpenTikZ workflow and hash-bound visual
   review.
-- Chapter-level stories and biography passages are model-selected editorial
-  choices. Structured biography boxes, cover, afterword, and QR output remain
-  available as dedicated delivery workflows.
+- Chapter-level stories and biography passages are selected by the model within
+  the project's enabled features. Biography boxes, cover, afterword, and QR
+  output are configurable delivery workflows.
 - New references append to the existing KB and source plan without rebuilding
   unrelated indexes or rewriting approved chapters.
 

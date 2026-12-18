@@ -1,69 +1,37 @@
-# OpenTikZ — Design Guide
+# OpenTikZ core visual guide
 
-Conventions that keep content consistent and make templates safely
-AI-editable. Both human contributors and Claude Code must follow these.
+This guide supports the bundled figure-authoring skill. It focuses on drawing decisions that improve clarity, mathematical fidelity, and readability in a printed book.
 
-The single skill that edits this content is `skills/using-opentikz/`; it reads
-each template's `edit_contract` (below) and the `reference/` material.
+## Lead with meaning
 
-## File format
+- Give each figure one principal message. Make the most important relation visually prominent and keep supporting details subordinate.
+- Choose a representation that fits the content. Use axes for quantitative relationships, geometric constructions for spatial relationships, directed graphs for mappings or dependencies, and panels for comparisons or multi-step explanations.
+- Preserve mathematical truth. A visual simplification must not change incidence, direction, scale, ordering, or logical implication.
 
-- Every `.tex` uses `\documentclass{standalone}` and must compile on its own.
-- Required preamble packages declared explicitly; list them in `.meta.json`
-  under `requires`.
-- 2-space indentation. One logical element per line where practical.
+## Compose for the page
 
-## Node naming convention
+- Set the available width and aspect ratio before positioning content. Reserve space for labels, annotations, legends, and the outer margin.
+- Use a small coordinate grid for complex compositions. Align related objects and distribute repeated elements evenly.
+- Group related content with spacing or a restrained background region. Leave visible separation between groups.
+- Place connectors behind foreground content and route them consistently. Minimize crossings and distinguish unavoidable crossings clearly.
+- Use panels when one canvas becomes too dense. Keep panel proportions, title placement, and reading direction consistent.
+- Do not solve crowding by shrinking all text. Reflow, simplify, widen, or split the composition while preserving its meaning.
 
-Nodes must have stable, descriptive names so the skill can target them:
-- Use semantic names: `(enc)`, `(dec)`, `(attn1)`, `(input)`, not `(a)`, `(b)`.
-- For repeated/indexed elements use a clear stem + index: `(layer1)`,
-  `(layer2)`, `(node-1)`.
-- Connections reference named nodes, never absolute coordinates, so the figure
-  stays editable when nodes move.
+## Keep a coherent visual system
 
-## Color
+- Reuse a small set of line widths, node shapes, corner treatments, and label styles.
+- Assign color by role rather than decorating each object independently. Use a color-blind-friendly palette and confirm that line patterns, labels, or shapes still distinguish categories in grayscale.
+- Keep mathematical notation in TeX text. Ensure labels do not touch node borders or overlap curves, axes, arrows, or one another.
+- Prefer flat, restrained fills. Use shadows, gradients, icons, and three-dimensional effects only when they clarify structure.
 
-- Never hard-code hex inline. Define palettes in `reference/color-palettes/` and
-  reference named colors (e.g. `otblue`, `otorange`).
-- Provide a light and a dark-friendly variant where feasible.
-- Default palette should be color-blind friendly.
+## Match the drawing method to the content
 
-## Layout
+- **Plots** use explicit axes, ticks, units, and scale. Place data points and curves from the stated values. Use marks or line styles as well as color to distinguish series.
+- **Geometric figures** use named points and consistent coordinates. Check the claimed parallelism, perpendicularity, incidence, orientation, and angle marks.
+- **Graphs and mappings** use a consistent edge direction and clear arrowheads. Label important relations close to their paths and avoid routing through nodes.
+- **Processes and systems** use aligned stages, repeated node styles, and a stable reading direction. Group loops and branches so that the path is easy to follow.
+- **Composite explanations** separate the main construction from derivations, insets, or annotations. Mark a correspondence between panels when the reader must compare them.
 
-- Prefer `positioning` library (`right=of`, `below=of`) over absolute coords.
-- Keep figures parametric: counts, spacing, and sizes as `\def` or pgfkeys at
-  the top of the file so they're easy to change.
+## Final-size check
 
-## Sizing for venues
-
-Templates should be adaptable to common column widths. The `using-opentikz` skill
-documents the `\resizebox` recipe for switching between single-column and
-double-column (e.g. CVPR/NeurIPS/ACL) widths once, for all templates.
-
-## Metadata (.meta.json) required fields
-
-`id`, `name`, `type` (icon|template|example), `domain` (array), `tags` (array),
-`venue` (array, optional), `author`, `license`, `requires` (array), `preview`.
-Optional: `description`, `featured`, `composed_of`, and — templates only —
-`edit_contract` (below). Validated against `meta.schema.json`. Use `tags` for
-search, `domain` for browse grouping.
-
-## Edit contract (templates only)
-
-Each template's `meta.json` carries an `edit_contract` — the structured,
-machine-readable knowledge the `using-opentikz` skill consumes (it replaces the
-old per-template `skill.md`). It has five parts:
-
-1. `parameters` — the `\def` macros that drive the figure: each `name` (with
-   backslash), an informal `type`, a `meaning`, and optional `default`/`invariant`.
-2. `node_naming` — the scheme skills target, e.g. `L<layer>-<neuron>, 1-based`.
-3. `styles` — the tikz style names (each appears as `<name>/.style=` in the `.tex`).
-4. `operations` — safe, contract-sanctioned edits (`id` + `summary`); prose.
-5. `invariants` — rules an edit must never break; prose.
-
-`validate.py` cross-checks **existence**: every `parameters[].name` must appear as
-a `\def` and every `styles[]` entry as a `/.style` in the sibling `.tex`, so the
-contract can never drift from the source. `operations`/`invariants` are prose and
-not machine-checked. See `templates/neural-net/template.meta.json` for a worked
-example.
+Inspect the rendered preview at the size it will occupy in the book. Check all labels, stroke visibility, arrow direction, line crossings, clipping, whitespace, and color contrast. If an element is hard to read at page size, change the composition instead of trusting the full-screen preview.
